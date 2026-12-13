@@ -148,7 +148,7 @@ class TaxCalcBenchAdapter:
         tax_years: tuple[str, ...] = TAX_YEARS,
         split: str = "full",
     ) -> None:
-        if split not in ("full", "sanity"):
+        if split not in ("full", "sanity", "parity"):
             raise ValueError(f"Unknown split: {split}")
         self.output_dir = Path(output_dir)
         self.benchmark_root = Path(benchmark_root).resolve()
@@ -171,6 +171,8 @@ class TaxCalcBenchAdapter:
             # Chosen over all cases first, so the six cases are the same
             # whatever --tax-year is given.
             cases = sanity_subset(_seeded_sample(cases))
+        elif self.split == "parity":
+            cases = parity_subset(_seeded_sample(cases), cases)
         cases = [c for c in cases if c.tax_year in self.tax_years]
         if self.task_ids:
             wanted = set(self.task_ids)
@@ -367,6 +369,47 @@ def sanity_subset(sample: list[SourceCase]) -> list[SourceCase]:
     picked += [c for c in sample if c.tax_year == TY24][:3]
     order = {id(c): i for i, c in enumerate(sample)}
     return sorted(picked, key=lambda c: order[id(c)])
+
+
+PARITY_EXTRA_SEED = 43
+
+
+def first_parity_cases(sample: list[SourceCase]) -> list[SourceCase]:
+    """The first ten parity cases, run first and kept when the set grew to 30.
+
+    From the seeded sample: the first case of each of the five TY25
+    jurisdictions (us, ca, il, ny, va) and the first five TY24 cases. The six
+    sanity cases are among them.
+    """
+    picked: list[SourceCase] = []
+    for jurisdiction in ("us", "ca", "il", "ny", "va"):
+        picked.append(next(c for c in sample
+                           if c.tax_year == TY25 and c.source_id.split("-")[1] == jurisdiction))
+    picked += [c for c in sample if c.tax_year == TY24][:5]
+    return picked
+
+
+def parity_subset(sample: list[SourceCase], cases: list[SourceCase]) -> list[SourceCase]:
+    """Thirty cases (about 30% of the benchmark) for the CLI-agent parity runs.
+
+    The ten of ``first_parity_cases`` plus twenty more drawn with
+    ``random.Random(43)`` from the other cases (sorted by name): two more TY25
+    cases per jurisdiction and ten more TY24 cases. That gives three TY25 cases
+    per jurisdiction and fifteen TY24 cases.
+    """
+    import random
+
+    first = first_parity_cases(sample)
+    taken = {id(c) for c in first}
+    rng = random.Random(PARITY_EXTRA_SEED)
+    rest = sorted((c for c in cases if id(c) not in taken), key=lambda c: (c.tax_year, c.source_id))
+    extra: list[SourceCase] = []
+    for jurisdiction in ("us", "ca", "il", "ny", "va"):
+        pool = [c for c in rest if c.tax_year == TY25 and c.source_id.split("-")[1] == jurisdiction]
+        extra += rng.sample(pool, 2)
+    extra += rng.sample([c for c in rest if c.tax_year == TY24], 10)
+    order = {id(c): i for i, c in enumerate(cases)}
+    return sorted(first + extra, key=lambda c: order[id(c)])
 
 
 def _load_upstream(root: Path) -> dict:

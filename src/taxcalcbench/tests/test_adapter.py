@@ -142,8 +142,16 @@ def test_case_lists_match_the_adapter_whatever_the_year_filter(tmp_path):
     assert rows("sanity", ("ty25", "ty24")) == sanity
     assert rows("sanity", ("ty24",)) == [r for r in sanity if r[1] == "ty24"]
     assert rows("sanity", ("ty25",)) == [r for r in sanity if r[1] == "ty25"]
+    parity = _case_list("parity_cases.txt")
+    first10 = _case_list("parity_cases_first10.txt")
+    assert len(parity) == 30 and set(sanity) <= set(first10) <= set(parity) <= set(full)
+    assert len(first10) == 10 and sorted(r[0].split("-")[1] for r in first10 if r[1] == "ty25") == ["ca", "il", "ny", "us", "va"]
+    assert sum(r[1] == "ty25" for r in parity) == 15
+    assert sorted(r[0].split("-")[1] for r in parity if r[1] == "ty25") == sorted(["ca", "il", "ny", "us", "va"] * 3)
+    assert rows("parity", ("ty25", "ty24")) == parity
+    assert rows("parity", ("ty24",)) == [r for r in parity if r[1] == "ty24"]
     with pytest.raises(ValueError):
-        TaxCalcBenchAdapter(output_dir=tmp_path, benchmark_root=Path(ROOT), split="parity")
+        TaxCalcBenchAdapter(output_dir=tmp_path, benchmark_root=Path(ROOT), split="half")
     # The original side's runs 4-5 used the same lines in the Harbor side's (byte-sorted task id) order.
     reordered = _case_list("full_cases_harbor_order.txt")
     assert sorted(reordered) == sorted(full) and reordered == sorted(full, key=lambda r: r[0].encode())

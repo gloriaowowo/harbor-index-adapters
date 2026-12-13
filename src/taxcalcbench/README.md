@@ -14,7 +14,7 @@ into Harbor tasks. Upstream code and data are pinned to commit
 | Coverage | 50 TY2025 cases and 51 TY2024 cases; no exclusions |
 | Reward | 1 if every scored line is exact, otherwise 0 (upstream's "correct returns (strict)") |
 | Verification | Deterministic; runs in a separate verifier container |
-| Status | Oracle 101/101. Parity matched: all 101 tasks, 5 runs per side, the run ranges overlap on all four upstream metrics (see Parity). Codex CLI: 35.0% strictly correct returns over 100 of 101 tasks. Dataset PR and parity artifacts linked below |
+| Status | Oracle 101/101. Parity matched with Codex CLI on both sides: 30 fixed tasks (29.7% of 101), 3 runs per side, the run ranges overlap on all four upstream metrics (see Parity). A supplementary single-call experiment on all 101 tasks also overlaps. Dataset PR and parity artifacts linked below |
 
 ## What is TaxCalcBench?
 
@@ -45,7 +45,7 @@ correct lines under each rule. Its leaderboard is per tax year.
 | Oracle | Renders every scored line from the case's `output.xml` in upstream's output format |
 | Task names | `column-tax/taxcalcbench__<task_id>`; TY2025 keeps the upstream case name, TY2024 gets the prefix `ty24-` |
 
-**Parity agent.** Upstream has no agent: it makes one model call per case. The
+**Single-call agent (supplementary parity).** Upstream has no agent: it makes one model call per case. The
 adapter ships `taxcalcbench-direct@1.0.0`
 ([parity_agent.py](src/taxcalcbench/parity_agent.py)), which sends that same
 call from the host and writes the reply into the task container.
@@ -135,14 +135,120 @@ uv run taxcalcbench --taxcalcbench-root /path/to/tax-calc-bench \
 | `--allow-other-ref` | Skip that check for `--taxcalcbench-root` |
 | `--ref` | Ref to clone when no checkout is given; defaults to the pinned commit |
 | `--tax-year` | `all` (default), `ty25` or `ty24` |
-| `--split` | `full` (default) or `sanity` (six fixed cases for the pre-run check) |
+| `--split` | `full` (default), `sanity` (six fixed cases for the pre-run check) or `parity` (the 30 cases of the CLI-agent parity runs) |
 | `--task-ids` | One or more task IDs (`ty25-ca-004`) or upstream case names |
 | `--limit` | First N selected tasks |
 | `--overwrite` | Regenerate existing task directories; an old task is replaced only when its new version is complete |
 
 ## Comparison with Original Benchmark (Parity)
 
-**Parity matched.** All 101 tasks, 5 runs per side: the run ranges overlap on
+**Parity matched.** Codex CLI on both sides, 30 fixed tasks, 3 runs per side:
+the run ranges overlap on all four upstream metrics.
+
+| Agent | Model | Metric | Runs | Dataset Size | Original (mean ± SEM) | Harbor (mean ± SEM) |
+|---|---|---|---|---|---|---|
+| codex@0.171.0 | openai/gpt-6-luna | Strictly correct returns (%) | 3 | 30 (29.7%) | 23.33 ± 1.92 | 22.22 ± 4.84 |
+| codex@0.171.0 | openai/gpt-6-luna | Correct by line (%) | 3 | 30 (29.7%) | 74.32 ± 0.55 | 73.04 ± 2.83 |
+| codex@0.171.0 | openai/gpt-6-luna | Lenient correct returns (%) | 3 | 30 (29.7%) | 30.00 ± 3.33 | 30.00 ± 5.09 |
+| codex@0.171.0 | openai/gpt-6-luna | Correct by line, lenient (%) | 3 | 30 (29.7%) | 77.47 ± 0.91 | 75.47 ± 2.96 |
+
+| Metric | Original, runs 1–3 | Harbor, runs 1–3 |
+|---|---|---|
+| Strictly correct returns (%) | 23.33, 20.00, 26.67 | 30.00, 23.33, 13.33 |
+| Correct by line (%) | 75.06, 74.65, 73.25 | 77.57, 67.85, 73.70 |
+| Lenient correct returns (%) | 23.33, 33.33, 33.33 | 40.00, 26.67, 23.33 |
+| Correct by line, lenient (%) | 75.83, 78.96, 77.63 | 79.15, 69.62, 77.65 |
+
+**Original side.** Upstream has no agent, so the original side is a fork of
+upstream at the pinned commit that adds
+[`agents/`](https://github.com/gloriaowowo/tax-calc-bench/tree/harbor-parity/agents),
+its tests (`tests/test_agents.py`) and a README note (`tax_calc_bench/` unchanged). Its runner gives each case to the CLI agent in a
+container and scores the answer with upstream's own evaluator.
+
+| What | Both sides |
+|---|---|
+| Agent | Codex CLI 0.171.0, `gpt-6-luna`, reasoning effort `high`, web search off; installed and launched with Harbor 0.28.0's commands |
+| Task | Same Dockerfile, input files and instruction text (upstream prompt + input locations); the answer goes to `/app/output/return.txt` |
+| Scoring | Upstream's evaluator on the fork side; the adapter's verifier on the Harbor side. All 180 counted answers, rescored with upstream's evaluator, give the same numbers |
+| Sandbox | Local Docker, 1 CPU, 2 GB; two cases at a time |
+| Network | Open while the agent installs; then only the model host, through Harbor's egress sidecar (the fork uses it unchanged). Every web request the agents tried (about 380 across the 30 cases: IRS, state tax sites, GitHub, PyPI) failed on both sides |
+| Time limits | Install 1800 s, agent 3600 s |
+| Failures | Sorted by Harbor's `ERROR_PATTERNS` (copied unchanged into the fork). A failure one of these patterns names as API, network or sandbox leaves the attempt unscored and the case runs again; any other failure counts as the agent's result (see Relay failures) |
+
+| Item | Setting |
+|---|---|
+| Tasks | 30 fixed cases ([parity_cases.txt](parity/parity_cases.txt), `--split parity`), 30 of 101 = 29.7%. The first 10: the first TY2025 case per jurisdiction (US, CA, IL, NY, VA) and the first five TY2024 cases of the adapter's seed-42 sample; the six sanity cases are among them. Then 20 more drawn with `random.Random(43)` from the other cases: 2 more TY2025 per jurisdiction and 10 more TY2024. In all 15 TY2025 (3 per jurisdiction) and 15 TY2024 |
+| Set size | The set grew from 10 to 30 cases after the first 3 runs. The 20 added cases ran in the same run folders with the same settings |
+| Runs | 3 per side, after a 2-case check on both sides: the first 10 cases on 2026-12-11, the 20 added cases on 2026-12-12 (US Pacific) |
+| Stopped launches | 12-11, 19:30: stopped when installs ran past the 360 s default on local Docker; the install limit was raised to 1800 s on both sides and the runs started fresh. 12-12, 13:30: a Harbor launch with `-i` and no `-p`, aborted and restarted at 13:31. Nothing from either counts |
+| Interrupted run | A session interruption on 12-12 stopped run 3 midway. Two unfinished Harbor trials were set aside (not counted) and the run resumed with the same settings |
+| Install failures | Codex installs that failed before launch on local Docker (mostly apt could not resolve `deb.debian.org`; a few npm `Missing optional dependency @openai/codex-linux-arm64`) have no score and are rerun on both sides. The fork retries up to 3 attempts; in run 2, 6 cases failed all 3 and were run again by resuming the run folder. Harbor does not retry setup failures, so they were rerun in a retry job (`-more20-retry`). They are not counted |
+| Relay failures | After launch, the team API relay sometimes rejected requests with `invalid_encrypted_content`, at times after 503 "No available channel". No error pattern names this, so the trial ends with a non-zero exit and is scored as an empty answer, the same rule on both sides. Original: 1 case (run 2). Harbor: 4 (3 in run 2, 1 in run 3; the run-3 one, `ty24-mfj-multiple-w2s-excess-social-security-tax`, is from the first 10 cases). This is the main reason Harbor run 2's by-line score is lower: 3 of the 5 relay failures fell in one hour on 12-12 (20:40–21:41), when Harbor ran 13 cases of run 2 and the fork 6 |
+| Endpoint | The Harbor-Index team API, `https://app.ppapi.ai/v1`, on both sides |
+| Cost | At least $1.15 on the Harbor side for all 30 cases × 3 runs (Harbor's LiteLLM price estimate from Codex's token counts, `cost_usd`; 20 trials record no cost, 4 of them relay failures that had used tokens); the original side used about the same tokens |
+| Comparison | [collect_agent_parity.py](parity/collect_agent_parity.py): counts the first scored attempt per case on each side, checks that agent, model, settings and sandbox match, that the fork's runs reached only the model host and that no Harbor job added allowed hosts, and reports mean ± sample SEM, the overlap check and a per-case interval |
+
+**What this sample can show.** The collector also prints the mean per-case gap
+(Harbor minus original, each case averaged over its runs) with a 95%
+t-interval over the 30 cases:
+
+| Metric | Gap (points) | 95% interval |
+|---|---|---|
+| Strictly correct returns | −1.11 | −10.05 to +7.83 |
+| Correct by line | −1.28 | −4.53 to +1.97 |
+| Lenient correct returns | 0.00 | −8.65 to +8.65 |
+| Correct by line, lenient | −2.00 | −4.71 to +0.70 |
+
+So the by-line metrics bound a systematic difference to under 5 points either
+way; the strict metrics rule out only differences above about 8 to 10 points.
+The supplementary experiment below covers all 101 tasks with one model call per
+case.
+
+**Reproduction.**
+
+```bash
+# Fork (original side), from a checkout of its harbor-parity branch
+export OPENAI_API_KEY=... OPENAI_BASE_URL=https://app.ppapi.ai/v1
+grep -v '^#' /path/to/adapters/src/taxcalcbench/parity/parity_cases.txt | cut -d' ' -f1 > parity_case_ids.txt
+uv run python -m agents.codex_agent --model gpt-6-luna -e docker \
+  --case-ids-file parity_case_ids.txt --num-workers 2 --setup-timeout-sec 1800 --run-name codex-parity-run1
+
+# Harbor side, from the repository root (one job per run, all 30 tasks)
+cd src/taxcalcbench && uv run taxcalcbench --split parity --output-dir ../../datasets/taxcalcbench-parity && cd ../..
+uv run --project src/taxcalcbench --extra parity harbor run \
+  -c src/taxcalcbench/run_taxcalcbench_codex.yaml --job-name codex-parity-run1
+# (a trial that failed while installing Codex: the same command with
+#  -p datasets/taxcalcbench-parity -i <task folder> and --job-name codex-parity-run1-retry,
+#  then pass jobs/codex-parity-run1,jobs/codex-parity-run1-retry to the collector)
+
+# After three runs on each side
+python3 src/taxcalcbench/parity/collect_agent_parity.py --cases src/taxcalcbench/parity/parity_cases.txt \
+  --original <fork>/jobs/codex-parity-run1 --original <fork>/jobs/codex-parity-run2 --original <fork>/jobs/codex-parity-run3 \
+  --harbor jobs/codex-parity-run1 --harbor jobs/codex-parity-run2 --harbor jobs/codex-parity-run3 \
+  --json parity-experiments/codex30/summary.json
+```
+
+The runs reported here are stored as several Harbor jobs per run: the first 10
+cases (`codex-parity-run{i}`), the 20 added cases (`codex-parity-run{i}-more20`)
+and, for runs 2 and 3, a retry job (`codex-parity-run{i}-more20-retry`): the install-failure reruns, and in run 3 also the 11 cases that had not started when the session was interrupted.
+The collector takes each run's jobs joined by commas, for example
+`--harbor jobs/codex-parity-run2,jobs/codex-parity-run2-more20,jobs/codex-parity-run2-more20-retry`.
+Each fork run (`codex-parity-run{i}`) holds all 30 cases.
+
+The job config holds the parity run's settings (local Docker, the parity
+split, two trials at a time, install limit 1800 s). The runner and a Harbor
+config ([run_taxcalcbench_claude_code.yaml](run_taxcalcbench_claude_code.yaml))
+also support Claude Code (checked on 2 cases only; no Claude Code parity is
+reported).
+
+### Supplementary: single-call parity on all 101 tasks
+
+This experiment came first. Both sides send upstream's one model call per
+case: unmodified upstream on the original side, `taxcalcbench-direct@1.0.0` on
+Harbor. It checks the prompt, inputs and scoring on every task.
+
+
+**Result.** All 101 tasks, 5 runs per side: the run ranges overlap on
 all four upstream metrics.
 
 | Agent | Model | Metric | Runs | Dataset Size | Original (mean ± SEM) | Harbor (mean ± SEM) |
@@ -159,7 +265,7 @@ all four upstream metrics.
 | Lenient correct returns (%) | 35.64, 37.62, 37.62, 35.64, 36.63 | 38.61, 35.64, 36.63, 37.62, 37.62 | +0.59 | 0.82 |
 | Correct by line, lenient (%) | 81.01, 81.20, 80.74, 79.76, 80.54 | 80.66, 80.46, 80.18, 80.67, 80.91 | −0.07 | 0.90 |
 
-**The gaps are run-to-run noise.** The gap is the difference between the two
+**The gaps are consistent with run-to-run noise.** The gap is the difference between the two
 5-run means; the paired test compares each task's 5-run average on the two
 sides, and p near 1 means no detectable difference. All four ranges still
 overlap with any one run left out. The MSE over the four gaps is 0.10; in 95%
@@ -193,8 +299,7 @@ disagreements with the stored scores.
 | Runs | 5 per side, 2026-11-25 to 2026-11-26 (US Pacific), after a 6-case sanity check on both sides |
 | Retries | A failed generation is left unscored and attempted again; the first valid attempt counts. Harbor: 9 of 514 trials invalid (Daytona sandbox build failures, one of them after the reply had arrived, one API stream error, 4 trials cancelled when run 4 stalled on a network outage), all retried. Original: 2 re-attempts |
 | Metrics | Upstream's four, as upstream computes them: strictly correct returns (%), correct by line (%), and their lenient versions, which accept a line within $5 of the expected amount |
-| Cost | About $7 on the team API: $2.81 for the original side (upstream's LiteLLM estimate, the 6-case sanity check included), about the same for the Harbor side (same requests), $1.32 for the Codex run |
-| Standard CLI agent | Codex CLI 0.171.0 with `gpt-6-luna`, Harbor side only, 1 run on Daytona ([run_taxcalcbench_codex.yaml](run_taxcalcbench_codex.yaml)): 35.0% strictly correct returns over 100 of 101 tasks; `ty25-va-001` has no score: in all three attempts Codex wrote its answer, then Daytona could not build the separate verifier sandbox |
+| Cost | About $5.6 on the team API: $2.81 for the original side (upstream's LiteLLM estimate, the 6-case sanity check included), about the same for the Harbor side (same requests) |
 
 **Reproduction.** Both sides read the API key from `OPENAI_API_KEY` and the
 endpoint from `OPENAI_BASE_URL` / `OPENAI_API_BASE`, and both use one clean
@@ -237,10 +342,6 @@ python3 src/taxcalcbench/parity/collect_parity.py \
            jobs/full-run3,jobs/full-run3-retry,jobs/full-run3-retry2 \
            jobs/full-run4,jobs/full-run4-retry,jobs/full-run4-retry2 jobs/full-run5 \
   --json parity-experiments/summary.json --export-dir parity-experiments/results_collection
-
-# Standard CLI agent (Harbor side only)
-uv run --project src/taxcalcbench --extra parity harbor run \
-  -c src/taxcalcbench/run_taxcalcbench_codex.yaml --job-name codex-full-run1
 ```
 
 `collect_parity.py` computes upstream's four metrics with the same arithmetic on
@@ -287,16 +388,19 @@ stays with that attempt and is never counted.
 | Link | Status |
 |---|---|
 | Original benchmark | [column-tax/tax-calc-bench@fdfe0db](https://github.com/column-tax/tax-calc-bench/tree/fdfe0db992ae9033f5b8b942633181a3596da64c) (unmodified; upstream's runner lists `gpt-6-luna`) |
+| Original side of the Codex parity | [gloriaowowo/tax-calc-bench, branch `harbor-parity`](https://github.com/gloriaowowo/tax-calc-bench/tree/harbor-parity) (upstream + `agents/`) |
 | Adapter PR | [harbor-index/adapters#27](https://github.com/harbor-index/adapters/pull/27) (first copy, closed: [harbor-framework/adapters#126](https://github.com/harbor-framework/adapters/pull/126)) |
 | Dataset PR | [harbor-framework/harbor-datasets#318](https://github.com/harbor-framework/harbor-datasets/pull/318) |
-| Parity PR (Hugging Face) | [harborframework/parity-experiments#321](https://huggingface.co/datasets/harborframework/parity-experiments/discussions/321); files mirrored at [gigiiii2025/taxcalcbench-parity-experiments@732f335](https://huggingface.co/datasets/gigiiii2025/taxcalcbench-parity-experiments/tree/732f335d671e6ee4c82483e17e47a78540640334/adapters/taxcalcbench) while that repository is over the Hub's file limit |
+| Parity files, Codex runs (Hugging Face) | [gigiiii2025/taxcalcbench-parity-experiments: `adapters/taxcalcbench/codex-parity`](https://huggingface.co/datasets/gigiiii2025/taxcalcbench-parity-experiments/tree/main/adapters/taxcalcbench/codex-parity) (mirror; harborframework/parity-experiments is over the Hub file limit, see #321) |
+| Parity files, single-call runs (Hugging Face) | [harborframework/parity-experiments#321](https://huggingface.co/datasets/harborframework/parity-experiments/discussions/321); files mirrored at [gigiiii2025/taxcalcbench-parity-experiments@732f335](https://huggingface.co/datasets/gigiiii2025/taxcalcbench-parity-experiments/tree/732f335d671e6ee4c82483e17e47a78540640334/adapters/taxcalcbench) while that repository is over the Hub's file limit |
 
 ## Notes & Caveats
 
 ### Validation
 
-Run with Harbor 0.27.0 on local Docker, on the task files this revision
-generates. Jobs marked "no model" used a local stand-in for the API that
+Run on local Docker, on the task files this revision generates (they are
+unchanged since these checks): the checks below with Harbor 0.27.0, the Codex
+parity with Harbor 0.28.0. Jobs marked "no model" used a local stand-in for the API that
 returns the reference answer; they test the plumbing only.
 
 | Check | Result |
@@ -306,21 +410,26 @@ returns the reference answer; they test the plumbing only.
 | Verifier hack controls ([attack_agent.py](src/taxcalcbench/attack_agent.py)) on `ty25-ny-002` and `ty24-single-senior-blind-over-65` (the oracle answer scores 1.0 on both): reward file written in advance; answer symlinked to the expected return; scripts planted in `/tests`; empty answer; 6 MiB answer | Reward 0 in all 10 trials |
 | Scorer failure (corrupted `scored_fields.json`) | Verifier error, no reward written |
 | Network during the agent phase, probed from inside the container | Default: `github.com`, `raw.githubusercontent.com` and `api.openai.com` all blocked. With `--allow-agent-host api.openai.com`: the GitHub hosts blocked, `api.openai.com` reached (HTTP 401 without a key). Oracle passes under the default |
-| Codex CLI 0.171.0 under the default (no model) | Installs in the task image; its requests reach the configured model endpoint; Harbor switches its web search off. The stand-in cannot serve Codex, so no answer was produced |
+| Codex CLI 0.171.0 under the default (no model) | Installs in the task image; its requests reach the configured model endpoint; Harbor switches its web search off. With the real model, see the Codex parity |
 | Parity agent failures in real trials (no model): a failed stream; a trial timeout under the parity config | `UnknownApiError` and `AgentTimeoutError`, both with an invalid reward; each job counts 0 trials |
 | Parity pipeline end to end (no model) | Sanity subset 6/6 on each side; dry runs on each side scored every case; `collect_parity.py` exits 0. It exits 1 with a sanity run given as one of the parity runs, with an original run made against another endpoint, and with a run's job folders given out of order. A retry job for one task runs from the documented command; joined to a run that already has that case, the collector keeps the first attempt and lists the retry as ignored. The upstream checkout shows 0 changed paths after all original-side runs |
 | Original-side script on the real upstream code (no model) | Stopped by SIGTERM in the middle of a case: the script exits with code 130 about 1 s later, upstream's processes are gone, `status.tsv` shows the case as `in_progress`, and `RERUN_FAILED=1` finishes the run with that case as attempt 2. A second launcher on the same run folder is refused while another `RUN` label runs alongside. The checkout shows 0 changed paths afterwards |
-| Unit tests ([tests](tests)) | 203 pass: every instruction is the exact upstream prompt followed by one notes block; the ported scorer equals upstream's `TaxReturnEvaluator` on oracle, empty, off-by-$1 and duplicated-line answers for all 101 cases, its command line writes the right reward for oracle, missing, empty, oversized and symlinked answers, and `test.sh` writes the oracle reward and none when the scorer fails; the parity agent's request equals the one upstream's `run_tax_return_test` sends for all 101 cases (and for two other OpenAI models on the 51 TY2024 cases, and under a model alias); failure mapping, incomplete downloads, cancelled and timed-out trials; the parity config; generation safety and the pinned-checkout check; the original-side launcher on a fake upstream checkout (private export, lock, stop by signal or closed terminal, reruns); the collector's statistics and completeness checks. |
+| Unit tests ([tests](tests)) | 220 pass with `TAXCALCBENCH_ROOT` and the `parity` extra (176 pass and 44 skip without them): every instruction is the exact upstream prompt followed by one notes block; the ported scorer equals upstream's `TaxReturnEvaluator` on oracle, empty, off-by-$1 and duplicated-line answers for all 101 cases, its command line writes the right reward for oracle, missing, empty, oversized and symlinked answers, and `test.sh` writes the oracle reward and none when the scorer fails; the parity agent's request equals the one upstream's `run_tax_return_test` sends for all 101 cases (and for two other OpenAI models on the 51 TY2024 cases, and under a model alias); failure mapping, incomplete downloads, cancelled and timed-out trials; the parity config; generation safety and the pinned-checkout check; the original-side launcher on a fake upstream checkout (private export, lock, stop by signal or closed terminal, reruns); the collectors' statistics and completeness checks; the fixed 30-case parity split and its first 10 cases; the CLI-agent collector's refusal of runs with another agent, model, setting, sandbox, open network or extra allowed host. The fork's runner has its own tests: 26 pass, 1 skipped. |
 
-With the real model: the parity runs and the Codex run above (Codex under the
-no-network default, on Daytona).
+With the real model: the Codex parity runs (local Docker, network limited to the model host on
+both sides) and the supplementary single-call runs (Daytona).
 
 ### Parity limits
 
 | Limit | Detail |
 |---|---|
-| Prompt cache | Only the original side records prompt-cache hits, so cache use cannot be compared between the sides |
-| Served model | The original side records no served-model name or response id, so routing cannot be compared per call |
+| Model name (Codex parity) | `gpt-6-luna` is an alias on the team API, which routes requests over several upstream channels; the two sides ran at the same time through the same API |
+| Agent transcripts (Codex parity) | The Harbor side keeps Codex's session files; the fork's runner kept only Codex's output log for the first 10 cases. After those runs (12-11, 22:36), the runner was changed to keep the session files too; the fork's git history starts after the runs, so this change has no commit of its own. The fork has session files (`sessions/*.jsonl`) for the 20 added cases of each run, 60 cases in all |
+| Parity set size (Codex parity) | The set grew from 10 to 30 cases after the first 3 runs; the 20 added cases ran in the same run folders with the same settings |
+| Failures outside the agent (Codex parity) | Install failures before launch are rerun on both sides and not counted. Relay failures after launch count as empty answers on both sides: 1 on the original side, 4 on Harbor; they explain most of Harbor run 2's lower by-line score |
+| Stopped and interrupted runs (Codex parity) | Two launches were stopped (12-11 19:30, 12-12 13:30) and run 3 was interrupted on 12-12 and resumed; nothing from the stopped launches or the two unfinished Harbor trials counts |
+| Prompt cache (single-call) | Only the original side records prompt-cache hits, so cache use cannot be compared between the sides |
+| Served model (single-call) | The original side records no served-model name or response id, so routing cannot be compared per call |
 | Another model | Unmodified upstream accepts any OpenAI model name for TY2024. Its TY2025 runner accepts only its own model list, so a model outside that list needs a fork whose only change widens the list; the parity agent and the original-side script then take the fork's commit from `TAXCALCBENCH_EXPECTED_REF`, which is recorded with every run (task generation ignores the variable) |
 
 ### Network and public answers
@@ -340,7 +449,7 @@ Agent installation runs before the agent phase with normal network access.
 The per-phase switch needs an environment backend that supports it: local
 Docker (on a host kernel with nftables support; tested with Colima) and
 Daytona (single-container tasks such as these) do; a backend without it
-rejects the task. The parity and Codex runs used Daytona. The no-network default matches upstream's base setting (no web
+rejects the task. The Codex parity runs used local Docker; the supplementary single-call runs used Daytona. The no-network default matches upstream's base setting (no web
 search); upstream's separate web-search leaderboard rows have no counterpart
 here.
 
@@ -369,7 +478,7 @@ scores stay comparable with upstream.
 | Streaming | Upstream's collector accepts a non-empty streamed reply that ends without a completion event. Both sides behave the same; the Harbor side records it in `request_meta.json` and the parity report lists such trials |
 | TY2024 calls | Sent without streaming, as upstream. A gateway with a short idle timeout can cut a long call (see "Which trials count") |
 | Served model | The Harbor side records the model name the API returned for each call; upstream's saved outputs do not, so the original side has the requested name only |
-| Versions | Verifier: lxml 6.1.0, upstream's locked version. Parity extra: LiteLLM 1.100.5 and OpenAI SDK 2.43.0, upstream's locked versions, with Harbor 0.27.0; other host packages (lxml, NumPy, google-genai, python-dotenv) resolve to newer versions than upstream's lock |
+| Versions | Verifier: lxml 6.1.0, upstream's locked version. Parity extra: LiteLLM 1.100.5 and OpenAI SDK 2.43.0, upstream's locked versions, with Harbor 0.28.0; other host packages (lxml, NumPy, google-genai, python-dotenv) resolve to newer versions than upstream's lock |
 
 ### Evaluation only
 
@@ -382,7 +491,7 @@ and no benchmark name.
 ## Installation / Prerequisites
 
 - Python 3.13+ (upstream's code, imported for generation and parity, requires it), uv, Git and Docker.
-- Harbor 0.27.0 or later (separate verifier and per-phase network policy).
+- Harbor 0.28.0 or later (separate verifier and per-phase network policy). The Codex parity runs used 0.28.0; the single-call runs and the checks under Validation used 0.27.0.
 - A checkout of the pinned upstream commit, or network access so the generator
   can clone it.
 - For the parity agent: `uv sync --extra parity` in `src/taxcalcbench`, an API

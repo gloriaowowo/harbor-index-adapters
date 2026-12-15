@@ -200,3 +200,57 @@ def test_paired_interval():
     b = [run({"x": 100.0, "y": 100.0}), run({"x": 0.0, "y": 100.0})]
     mean, low, high = cap.paired_interval(a, b, ["x", "y"], "strict")
     assert mean == 25.0 and round(low, 3) == round(25 - 12.706 * 25, 3) and round(high, 3) == round(25 + 12.706 * 25, 3)
+
+
+RELAY_END = (
+    '{"type":"error","message":"{\\"error\\":{\\"code\\":\\"invalid_encrypted_content\\"}}"}\n'
+    '{"type":"turn.failed","error":{"message":"{\\"error\\":{\\"code\\":\\"invalid_encrypted_content\\"}}"}}\n'
+)
+OTHER_FAILURE_END = '{"type":"turn.failed","error":{"message":"stream disconnected"}}\n'
+
+
+def _transcript(folder: Path, text: str) -> None:
+    (folder / "agent").mkdir(parents=True, exist_ok=True)
+    (folder / "agent" / "codex.txt").write_text('{"type":"turn.started"}\n' + text)
+
+
+def test_relay_failure_is_not_counted_on_harbor(tmp_path):
+    job, retry = tmp_path / "run2", tmp_path / "run2-relay-retry"
+    _trial(job, "ty24-a", 1, _score(False, 0.4, found=False), exception="NonZeroAgentExitCodeError")
+    _transcript(job / "ty24-a__1", RELAY_END)
+    run = cap.harbor_run([job])
+    assert run["scored"] == {} and run["not_counted"] == [f"ty24-a: {cap.RELAY_FAILURE}"]
+    _trial(retry, "ty24-a", 2, _score(True, 1.0), started="2026-01-02T00:00:00Z")
+    assert cap.harbor_run([job, retry])["scored"]["ty24-a"]["strict"] == 100.0
+
+
+def test_other_failed_turns_still_count(tmp_path):
+    _trial(tmp_path / "job", "ty24-a", 1, _score(False, 0.4, found=False), exception="NonZeroAgentExitCodeError")
+    _transcript(tmp_path / "job" / "ty24-a__1", OTHER_FAILURE_END)
+    assert "ty24-a" in cap.harbor_run([tmp_path / "job"])["scored"]
+    # a relay error earlier in the transcript that Codex recovered from does not void the attempt
+    _trial(tmp_path / "ok", "ty24-a", 1, _score(True, 1.0))
+    _transcript(tmp_path / "ok" / "ty24-a__1", RELAY_END + '{"type":"turn.completed"}\n')
+    assert "ty24-a" in cap.harbor_run([tmp_path / "ok"])["scored"]
+
+
+def test_relay_failure_is_not_counted_on_the_original_side_and_a_retry_folder_fills_it(tmp_path):
+    run, retry = tmp_path / "run2", tmp_path / "run2-relay-retry"
+    _original(run, [("ty25-ca-001", True, _score(True, 1.0), True), ("ty24-a", True, _score(False, 0.4), False)])
+    results = json.loads((run / "results.json").read_text())
+    results["records"][1]["outcome"] = "agent_error"
+    (run / "results.json").write_text(json.dumps(results))
+    _transcript(run / "ty24-a", RELAY_END)
+    first = cap.original_run(run)
+    assert "ty24-a" not in first["scored"] and first["not_counted"] == [f"ty24-a: {cap.RELAY_FAILURE}"]
+    _original(retry, [("ty24-a", True, _score(False, 0.5), True)])
+    both = cap.original_run([run, retry])
+    assert both["scored"]["ty24-a"]["by_line"] == 50.0 and both["name"] == "run2+run2-relay-retry"
+    assert cap.run_metrics(both, CASES)["by_line"] == 75.0
+
+
+def test_original_retry_folder_must_match_the_run(tmp_path):
+    _original(tmp_path / "run", [("ty24-a", True, _score(False, 0.4), True)])
+    _original(tmp_path / "retry", [("ty24-a", True, _score(False, 0.4), True)], network="open")
+    with pytest.raises(SystemExit):
+        cap.original_run([tmp_path / "run", tmp_path / "retry"])

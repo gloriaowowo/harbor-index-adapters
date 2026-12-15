@@ -6,8 +6,9 @@
         --harbor jobs/codex-run1,jobs/codex-run1-retry --harbor jobs/codex-run2 ...
 
 One ``--original`` is one run of the fork's ``agents/`` runner (a folder with
-``results.json``). One ``--harbor`` is one Harbor run: a job folder, plus the
-job folders of its retries, comma-separated.
+``results.json``), plus the folders of its retries, comma-separated. One
+``--harbor`` is one Harbor run: a job folder, plus the job folders of its
+retries, comma-separated.
 
 Which attempts count (the same rule on both sides):
 
@@ -22,8 +23,11 @@ Which attempts count (the same rule on both sides):
 
 The agent's failures are sorted by Harbor's own error patterns
 (``BaseInstalledAgent.ERROR_PATTERNS``, copied unchanged into the fork's
-``agents/error_patterns.py``). An API failure that no pattern names ends as a
-plain non-zero exit, so it counts, on both sides alike.
+``agents/error_patterns.py``). One API failure that no pattern names is also
+left without a score: the model relay rejecting the agent's own reasoning
+items, where Codex's transcript ends in ``turn.failed`` with the error code
+``invalid_encrypted_content``. Any other non-zero exit counts, on both sides
+alike.
 
 All runs must share one agent version, model, agent settings and sandbox type,
 and the agent must have reached only the model endpoint on both sides (the
@@ -54,6 +58,9 @@ COUNTED_FAILURES = frozenset({
 # A non-zero exit counts only when it is the agent's own launch that failed.
 LAUNCH_MARKS = ("codex exec ", "--output-format=stream-json")
 ANSWER_DIR = "/app/output"
+# The model relay's failure that ends Codex's turn: an API failure, left without a score.
+RELAY_FAILURE_CODE = "invalid_encrypted_content"
+RELAY_FAILURE = f"API relay failure ({RELAY_FAILURE_CODE})"
 METRICS = (
     ("strict", "Strictly correct returns (%)"),
     ("by_line", "Correct by line (%)"),
@@ -88,24 +95,54 @@ def _case_score(source: dict) -> dict:
     return score
 
 
-def original_run(run_dir: Path) -> dict:
-    """Scores of one run of the fork's runner: case id -> the four numbers."""
-    results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+def relay_failed(transcript: Path) -> bool:
+    """True when Codex's transcript (``codex exec --json``) ends in a relay failure."""
+    try:
+        lines = [line for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+        last = json.loads(lines[-1])
+    except (OSError, IndexError, json.JSONDecodeError):
+        return False
+    return (isinstance(last, dict) and last.get("type") == "turn.failed"
+            and RELAY_FAILURE_CODE in json.dumps(last.get("error")))
+
+
+def original_run(run_dirs: Path | list[Path]) -> dict:
+    """Scores of one run of the fork's runner (a run folder and its retries): case id -> the four numbers."""
+    if isinstance(run_dirs, Path):
+        run_dirs = [run_dirs]
     scored: dict[str, dict] = {}
     not_counted: list[str] = []
     no_answer: list[str] = []
-    for record in results["records"]:
-        case_id = record["case_id"]
-        if not record["scored"]:
-            not_counted.append(f"{case_id}: {record['outcome']} ({record.get('failure') or 'no name'})")
-            continue
-        if case_id in scored:
-            raise SystemExit(f"{run_dir}: two counted attempts for {case_id}")
-        scored[case_id] = _case_score(record)
-        if not record["answer_found"]:
-            no_answer.append(case_id)
+    headers = []
+    for run_dir in run_dirs:
+        results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+        headers.append(results)
+        in_this_folder: set[str] = set()
+        for record in results["records"]:
+            case_id = record["case_id"]
+            if not record["scored"]:
+                not_counted.append(f"{case_id}: {record['outcome']} ({record.get('failure') or 'no name'})")
+                continue
+            if record.get("outcome") == "agent_error" and relay_failed(run_dir / case_id / "agent" / "codex.txt"):
+                not_counted.append(f"{case_id}: {RELAY_FAILURE}")
+                continue
+            if case_id in in_this_folder:
+                raise SystemExit(f"{run_dir}: two counted attempts for {case_id}")
+            in_this_folder.add(case_id)
+            if case_id in scored:
+                continue  # an earlier folder already has this case's counted attempt
+            scored[case_id] = _case_score(record)
+            if not record["answer_found"]:
+                no_answer.append(case_id)
+    results = headers[0]
+    for other in headers[1:]:
+        for key in ("agent", "model", "environment", "network"):
+            if other.get(key) != results.get(key):
+                raise SystemExit(f"{run_dirs[0]}: the run and its retries differ in {key}")
+        if (other.get("settings") or {}) != (results.get("settings") or {}):
+            raise SystemExit(f"{run_dirs[0]}: the run and its retries were run with different settings")
     return {
-        "name": run_dir.name,
+        "name": "+".join(d.name for d in run_dirs),
         "agent": results["agent"],
         "model": results["model"],
         "settings": results.get("settings") or {},
@@ -133,6 +170,8 @@ def harbor_trial(trial_dir: Path) -> tuple[str, str, dict | None, str, dict]:
         message = exception.get("exception_message") or ""
         if kind == "NonZeroAgentExitCodeError" and not any(mark in message for mark in LAUNCH_MARKS):
             return case_id, started, None, "a step before the agent's launch failed", identity
+        if kind == "NonZeroAgentExitCodeError" and relay_failed(trial_dir / "agent" / "codex.txt"):
+            return case_id, started, None, RELAY_FAILURE, identity
     if result.get("agent_execution") is None:
         return case_id, started, None, "the agent did not run", identity
     manifest_path = trial_dir / "artifacts" / "manifest.json"
@@ -254,14 +293,14 @@ def fmt(pair: tuple[float, float | None]) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--cases", type=Path, required=True, help="Case list (first column: case id)")
-    parser.add_argument("--original", action="append", default=[], type=Path)
+    parser.add_argument("--original", action="append", default=[], help="run dir[,retry run dir...]")
     parser.add_argument("--harbor", action="append", default=[], help="job dir[,retry job dir...]")
     parser.add_argument("--json", type=Path, help="Write the metrics block for parity_experiment.json")
     args = parser.parse_args()
 
     cases = read_cases(args.cases)
     sides = {
-        "original": [original_run(d) for d in args.original],
+        "original": [original_run([Path(p) for p in spec.split(",")]) for spec in args.original],
         "harbor": [harbor_run([Path(p) for p in spec.split(",")]) for spec in args.harbor],
     }
     complete = True

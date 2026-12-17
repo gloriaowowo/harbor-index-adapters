@@ -274,6 +274,35 @@ def test_scorer_command_line_writes_the_reward(generated, tmp_path):
             assert (result["output_found"], result["output_too_large"]) == (found, too_large), (task_id, name)
 
 
+def _strict_json(text: str):
+    def refuse(name):
+        raise AssertionError(f"{name} is not JSON")
+    return json.loads(text, parse_constant=refuse)
+
+
+@pytest.mark.parametrize("amount, written", [("1e999", "inf"), ("-1e999", "-inf"), ("nan", "nan")])
+def test_scorer_report_stays_strict_json_for_non_finite_amounts(generated, tmp_path, amount, written):
+    # An amount such as 1e999 parses to infinity: the line fails and the reward is 0,
+    # and the report holds the amount as text so that any JSON reader accepts it.
+    _, out = generated
+    for task_id in ("ty25-ca-001", "ty24-single-senior-blind-over-65"):
+        task = out / task_id
+        lines = (task / "solution" / "oracle_return.txt").read_text().splitlines()
+        first = next(i for i, line in enumerate(lines) if "|" in line)
+        lines[first] = lines[first].rsplit("|", 1)[0] + f"| {amount}"
+        answer = tmp_path / f"answer-{task_id}.txt"
+        answer.write_text("\n".join(lines) + "\n")
+        proc, report, reward = _score_cli(task, answer, tmp_path)
+        assert proc.returncode == 0, (task_id, proc.stderr)
+        assert reward.read_text().strip() == "0", task_id
+        result = _strict_json(report.read_text())
+        assert result["strictly_correct_return"] is False and result["lenient_correct_return"] is False
+        wrong = [line for line in result["lines"] if not line["correct"]]
+        assert len(wrong) == 1 and wrong[0]["actual"] == written and wrong[0]["lenient_correct"] is False, task_id
+        assert all(isinstance(line["actual"], (int, float)) for line in result["lines"] if line["correct"])
+        assert all(isinstance(line["expected"], (int, float)) for line in result["lines"])
+
+
 def test_scorer_failure_writes_no_reward(generated, tmp_path):
     _, out = generated
     task = tmp_path / "broken"

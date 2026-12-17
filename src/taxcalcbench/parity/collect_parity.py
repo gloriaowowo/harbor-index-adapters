@@ -101,6 +101,7 @@ CORRECT_MARK = ": ✓ correct, expected:"
 INCORRECT_MARK = ": ✗ incorrect, expected:"
 LINE_RESULT = re.compile(r": (✓ correct|✗ incorrect), expected: (\S+), actual: (\S+)[ \t]*$", re.M)
 LENIENT_DOLLARS = 5  # upstream: abs(actual - expected) <= 5
+NON_FINITE_TEXT = ("inf", "-inf", "nan")
 METRICS = ("strict", "by_line", "lenient_strict", "lenient_by_line")
 LABELS = {"strict": "strict", "by_line": "by-line", "lenient_strict": "lenient strict",
           "lenient_by_line": "lenient by-line"}
@@ -273,6 +274,8 @@ def _harbor_trial(trial: Path, result: dict) -> tuple[dict | None, str, dict]:
             raise SystemExit(f"{score_file}: {key} is not true/false")
     for line in lines:
         e, a = line.get("expected"), line.get("actual")
+        # The verifier writes infinity and NaN as text, since JSON has no form for them.
+        e, a = (float(v) if isinstance(v, str) and v in NON_FINITE_TEXT else v for v in (e, a))
         if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (e, a)):
             raise SystemExit(f"{score_file}: a line has no numeric expected/actual amount")
         # The verifier's rule, which is upstream's: exact equality, and abs(actual - expected) <= 5.

@@ -992,6 +992,9 @@ def test_a_wrong_lenient_summary_in_upstreams_report_is_rejected(tmp_path):
     (lambda s: {**s, "lenient_correct_return": "true"}, "lenient_correct_return is not true/false"),
     (lambda s: {**s, "lines": [{**s["lines"][0], "actual": 50.0}] + s["lines"][1:]}, "disagree with the line's own amounts"),
     (lambda s: {**s, "lines": [{k: v for k, v in x.items() if k != "expected"} for x in s["lines"]]}, "no numeric expected/actual"),
+    (lambda s: {**s, "lines": [{**s["lines"][0], "actual": "a lot"}] + s["lines"][1:]}, "no numeric expected/actual"),
+    # Infinity written as text is read as the amount it is: a line marked correct cannot hold it.
+    (lambda s: {**s, "lines": [{**s["lines"][0], "actual": "inf"}] + s["lines"][1:]}, "disagree with the line's own amounts"),
     (lambda s: {**s, "lenient_correct_by_line_score": 0.99}, "lenient_correct_by_line_score disagrees"),
     (lambda s: {**s, "correct_by_line_score": 0.5}, "correct_by_line_score disagrees"),
 ])
@@ -1001,6 +1004,24 @@ def test_inconsistent_lenient_results_on_the_harbor_side_are_rejected(tmp_path, 
     score.write_text(json.dumps(change(json.loads(score.read_text()))))
     proc, report = _run(tmp_path, cases_file, jobs)
     assert proc.returncode != 0 and report is None and message in proc.stderr
+
+
+def test_non_finite_amounts_written_as_text_are_read_as_wrong_lines(tmp_path):
+    # The verifier writes infinity and NaN as text; a wrong line that holds one gives the same result.
+    cases_file, jobs = _setup(tmp_path, [FULL, ALT], [FULL, ALT])
+    before = _run(tmp_path, cases_file, jobs)
+    changed = 0
+    for text in ("inf", "-inf", "nan"):
+        for score in sorted(tmp_path.rglob("verifier/score.json")):
+            s = json.loads(score.read_text())
+            for line in s["lines"]:
+                if not line["lenient_correct"]:
+                    line["actual"] = text
+                    changed += 1
+            score.write_text(json.dumps(s))
+        proc, report = _run(tmp_path, cases_file, jobs)
+        assert (proc.returncode, report) == (before[0].returncode, before[1]), (text, proc.stderr)
+    assert changed > 0 and before[1] is not None
 
 
 def test_the_lenient_rule_follows_upstreams_five_dollar_boundary(tmp_path):

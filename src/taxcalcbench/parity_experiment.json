@@ -17,6 +17,7 @@
       "https://github.com/harbor-framework/harbor-datasets/pull/318"
     ],
     "parity_pr": [
+      "https://huggingface.co/datasets/harborframework/parity-experiments/discussions/321",
       "https://huggingface.co/datasets/gigiiii2025/taxcalcbench-parity-experiments/tree/70dc2130c027273678652b881b0f3c59487c096a/adapters/taxcalcbench/codex-parity"
     ],
     "metrics": [

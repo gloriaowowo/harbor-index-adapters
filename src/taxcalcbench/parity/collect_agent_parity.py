@@ -307,11 +307,19 @@ def main() -> None:
     values: dict[str, dict[str, list[float]]] = {side: {m: [] for m, _ in METRICS} for side in sides}
     identities = set()
     setups = set()
+    # Within one side every run must record the same settings: a setting that one run
+    # omits and another sets is a conflict, and would otherwise drop out of the comparison below.
+    for side, runs in sides.items():
+        recorded = sorted({json.dumps(run["settings"], sort_keys=True) for run in runs})
+        if len(recorded) > 1:
+            complete = False
+            print(f"{side:8s} runs do not record the same agent settings: {recorded}")
+    # The fork's runner records more settings than the Harbor config names; across sides compare the shared ones.
+    all_runs = [run for runs in sides.values() for run in runs]
+    shared = sorted(set.intersection(*(set(run["settings"]) for run in all_runs))) if all_runs else []
     for side, runs in sides.items():
         for run in runs:
             identities.add((run["agent"], (run["model"] or "").split("/")[-1]))
-            # The fork's runner records more settings than the Harbor config names; compare the shared ones.
-            shared = sorted(set.intersection(*(set(r["settings"]) for rs in sides.values() for r in rs)))
             setups.add((run["environment"], json.dumps({k: run["settings"][k] for k in shared}, sort_keys=True)))
             if run.get("network") != "model-host-only":
                 complete = False

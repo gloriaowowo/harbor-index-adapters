@@ -181,6 +181,16 @@ def test_cli_reports_overlap_and_writes_the_metrics_block(tmp_path):
         assert not (tmp_path / "m.json").exists()  # no metrics block from a failed comparison
         (tmp_path / "m.json").write_text("[]")
 
+    # a setting that one Harbor run omits is a conflict on that side, also next to a run that sets another value
+    _trial(tmp_path / "unset", "ty25-ca-001", 1, _score(True, 1.0), kwargs={"version": "0.171.0"})
+    _trial(tmp_path / "unset", "ty24-a", 1, _score(True, 1.0), kwargs={"version": "0.171.0"})
+    for extra in ([str(tmp_path / "unset")], [str(tmp_path / "effort"), str(tmp_path / "unset")]):
+        (tmp_path / "m.json").unlink()
+        done = subprocess.run(args + [x for job in extra for x in ("--harbor", job)], capture_output=True, text=True)
+        assert done.returncode == 1 and "harbor   runs do not record the same agent settings" in done.stdout, done.stdout
+        assert not (tmp_path / "m.json").exists()
+        (tmp_path / "m.json").write_text("[]")
+
     # a fork run with an open network is refused
     _original(tmp_path / "open", [("ty25-ca-001", True, _score(True, 1.0), True),
                                   ("ty24-a", True, _score(True, 1.0), True)], network="open")

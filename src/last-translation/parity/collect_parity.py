@@ -87,6 +87,8 @@ CASE_PREFIX = "ltbv1-"
 # What every run must share, on both sides.
 IDENTITY = ("agent", "version", "model", "reasoning_effort", "judge_model", "judge_api_base",
             "upstream_commit", "data_revision", "environment")
+# What the judge stores about a rejected request (tests/judge.py rejection_error).
+REJECTION_FIELDS = ("type", "code", "param", "message", "error_type", "provider_code", "provider_name", "raw")
 METRIC = "Pass rate (%)"
 BENCHMARK = "Last Translation Benchmark (LTBv1-eval)"
 
@@ -139,6 +141,14 @@ def _count_judge_requests(run: dict, item: int, judged: list) -> None:
     rejected = [r["rejected_status"] for r in judged if r["rejected_status"] is not None]
     if rejected:
         run["judge_rejected"][item] = rejected
+    for r in judged:
+        if r["rejected_status"] is not None:
+            # what the endpoint said, as the judge stored it (without keys)
+            err = r.get("rejected_error")
+            said = ", ".join(f"{k} {err[k]!r}" for k in REJECTION_FIELDS
+                             if err.get(k)) if isinstance(err, dict) else ""
+            kind = f"HTTP {r['rejected_status']}: {said or 'no error text recorded'}"
+            run["judge_rejection_kinds"][kind] = run["judge_rejection_kinds"].get(kind, 0) + 1
     if any(r["rejected_status"] is None and not r.get("served_model") for r in judged):
         run["no_served_model"].append(item)
 
@@ -156,7 +166,7 @@ def _item_of_case(case_id: str) -> int:
 def _new_run(name: str, folders: list[Path]) -> dict:
     return {"name": name, "folders": [str(f.resolve()) for f in folders], "scored": {}, "rules": {},
             "no_answer": [], "not_counted": [], "extra": set(), "identities": set(), "judge_served": set(),
-            "judge_requests": 0, "judge_rejected": {}, "no_served_model": [], "checksums": {}, "problems": []}
+            "judge_requests": 0, "judge_rejected": {}, "judge_rejection_kinds": {}, "no_served_model": [], "checksums": {}, "problems": []}
 
 
 def _add_identity(run: dict, identity: dict) -> None:
@@ -200,7 +210,7 @@ def original_run(run_dir: Path, ids: list[int]) -> dict:
         if found != bool(record.get("answer_found")) or report.get("translation") != text:
             raise DataError(f"{case_dir}: the judged text is not the saved answer file")
         if report.get("id") != item:
-            raise DataError(f"{case_dir}: score.json is for item {report.get('id')}")
+            raise DataError(f"{case_dir}: score.json is for item {report.get('id')!r}, the folder for {item!r}")
         run["rules"][item] = check_rules(str(case_dir / "score.json"), text, report.get("rules"), passed)
         run["scored"][item] = passed
         if not found or text == "":
@@ -263,7 +273,7 @@ def harbor_trial(trial_dir: Path) -> dict:
     if report.get("translation") != text:
         return not_counted("the verifier judged a different text than the collected answer file")
     if report.get("id") != trial["item"]:
-        raise DataError(f"{score_path}: score.json is for item {report.get('id')}")
+        raise DataError(f"{score_path}: score.json is for item {report.get('id')!r}, the trial for {trial['item']!r}")
     passed = report["reward"] == 1
     trial["score"] = {
         "pass": passed,
@@ -465,6 +475,8 @@ def compare(ids: list[int], sides: dict[str, list[dict]],
             if rejected:
                 lines.append(f"         the judge endpoint rejected {rejected} of {run['judge_requests']} requests "
                              f"(HTTP 400/422): items {', '.join(map(str, sorted(run['judge_rejected'])))}")
+                for kind, n in sorted(run["judge_rejection_kinds"].items()):
+                    lines.append(f"           {n} x {kind}")
                 if rejected == run["judge_requests"]:
                     complete = False
                     lines.append("         every judge request was rejected: a judge configuration failure, no result")
@@ -548,11 +560,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json and args.json.exists():
         args.json.unlink()  # never leave an earlier block behind a failed comparison
-    ids = read_id_list(args.ids)
     harbor_specs = [[Path(p) for p in spec.split(",") if p] for spec in args.harbor]
     for path in [args.ids, *args.original, *(d for dirs in harbor_specs for d in dirs)]:
         if not path.exists():
             parser.error(f"{path} does not exist")
+    try:
+        ids = read_id_list(args.ids)
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         sides = {
             "original": [original_run(d, ids) for d in args.original],

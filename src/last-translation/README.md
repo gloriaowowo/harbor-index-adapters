@@ -48,11 +48,16 @@ fail (`scripts/41-score_leaderboard.py`).
 - **Upstream's reply rules.** A degenerate reply becomes `"teapot"`, one with
   "our " 1,000 or more times becomes `teapot`, and a request the endpoint
   rejects as bad or unprocessable (HTTP 400/422) gets the reply `teapot`, as
-  upstream's client does with its server's 418 for such requests. Each rule
-  records the rejection status, and `collect_parity.py` does not accept a run
-  with a rejected request until someone has looked at it, because a wrong
-  judge setting gives the same status. The parity runs have none in 666 judge
-  requests.
+  upstream's client does with its server's 418 for such requests. A wrong
+  judge setting (an unsupported parameter, an unknown model name) gives the
+  same status, and the verifier scores it the same way: a plain run with a
+  broken judge setting shows 0%. To tell the two apart, each rule records the
+  status and what the error body says (type, code, param, message, and the
+  provider's reason from the error metadata; the key is removed), and
+  `collect_parity.py` prints them and does not accept a run with
+  a rejected request until someone has looked at it. The parity runs have
+  none in 666 judge requests; the rejection path has run only against a local
+  stub.
 - **Outages are rerun.** Timeouts, 408/409/429 and 5xx are retried; if the
   judge stays unreachable, the trial has no valid reward and is run again (the
   original-side runner does the same). Each judge request has 120 s and
@@ -61,7 +66,8 @@ fail (`scripts/41-score_leaderboard.py`).
 - **Splits.** `full` (911), `parity` (70: one item from each of 70 language
   pairs), `sanity` (6). The id lists in `parity/` are the splits: `--split parity`
   and the original-side runner read the same file. (The lists were drawn with
-  a fixed seed; a unit test keeps the sampler and the files equal.)
+  a fixed seed; a unit test, which needs the data file, keeps the sampler
+  and the files equal.)
 
 ## Generated Task Structure
 
@@ -130,6 +136,16 @@ sha256; `--data-path` takes a local copy.
 | 3 | 12.86 (9 of 70) | 12.86 (9 of 70) |
 | Range | 11.43 to 15.71 | 10.00 to 14.29 |
 
+Judge: the API reported `google/gemini-3.8-flash` for all 666 judge requests
+(original 341, Harbor 325) and rejected none.
+
+Code since the runs: three changes to the judge code, none of which changes a
+score. The request limit was 600 s (now 120 s; no item's judging took more
+than 50 s), the judge model name had a default (the runs set it explicitly),
+and the error text of a rejected request was not stored (none was rejected).
+The task files the Harbor runs used differ from the current ones only in
+`tests/judge.py` and in the `task.toml` lines for these settings.
+
 Per-item gap, Harbor minus original, mean and 95% t-interval over the 70
 items: −0.95 [−5.23, +3.32]. Every run scored all 70 items on both sides.
 
@@ -145,7 +161,7 @@ Four things a reader should know, each detailed below:
 ### Settings
 
 Upstream has no agent, so the original side is a fork of upstream at `dff5868`
-with an added `agents/` runner (https://github.com/gloriaowowo/last-translation-benchmark/tree/dc3a9b9805e4d444d558e796e2b918cdc6c0cba0, branch `harbor-parity`;
+with an added `agents/` runner (https://github.com/gloriaowowo/last-translation-benchmark/tree/c90784bbd283d73901aceefadffc2ce3ecdf19b3, branch `harbor-parity`;
 upstream's code is unchanged; the branch adds `agents/`,
 `tests/test_agents.py`, `pyproject.toml`, `uv.lock`, a README note and a
 `.gitignore` line). The runner

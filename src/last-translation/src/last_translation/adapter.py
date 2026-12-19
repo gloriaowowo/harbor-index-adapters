@@ -36,7 +36,7 @@ SAMPLE_SEED = 20261127
 PARITY_SIZE = 70
 SANITY_SIZE = 6
 # Per-request timeout of a judge call (Harbor's verifier and the original-side runner).
-# A judge call sends about 130 tokens and gets a one-word reply; in the parity runs
+# A judge call sends about 130 tokens and gets a short reply; in the parity runs
 # all rules of an item were judged within 50 s. A call that times out is an outage and is retried.
 REQUEST_TIMEOUT_SEC = 120
 JUDGE_ATTEMPTS = 6  # tests/judge.py MAX_ATTEMPTS (unit-tested)

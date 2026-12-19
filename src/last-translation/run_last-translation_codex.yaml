@@ -1,6 +1,6 @@
 # Parity, Harbor side: Codex on the 70-item parity split, local Docker.
 # The original side runs the same Codex version, model and settings through the
-# fork's agents/ runner (https://github.com/gloriaowowo/last-translation-benchmark/tree/dc3a9b9805e4d444d558e796e2b918cdc6c0cba0, branch harbor-parity).
+# fork's agents/ runner (https://github.com/gloriaowowo/last-translation-benchmark/tree/c90784bbd283d73901aceefadffc2ce3ecdf19b3, branch harbor-parity).
 #
 #   (from src/last-translation)  uv run last-translation --split parity --output-dir ../../datasets/last-translation-parity
 #   (from the repository root)

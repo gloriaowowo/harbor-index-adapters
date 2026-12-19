@@ -203,7 +203,7 @@ def _run_judge(tmp_path, translation: str | None, replies, monkeypatch):
         r = replies[len(calls) - 1]
         if r == "UNAVAILABLE":
             raise judge.JudgeUnavailable("judge down")
-        return r, "judge-served", None
+        return r, "judge-served", None, None
 
     monkeypatch.setattr(judge, "call_judge", fake)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
@@ -256,12 +256,15 @@ class _Stub:
                 n = int(self.headers.get("Content-Length", 0))
                 stub.requests.append((self.headers.get("Authorization"), json.loads(self.rfile.read(n))))
                 status, body = stub.script.pop(0)
-                data = body if isinstance(body, bytes) else json.dumps(body).encode()
+                cut = isinstance(body, tuple)  # ("cut", bytes): the body stops before its announced length
+                data = body[1] if cut else body if isinstance(body, bytes) else json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(len(data) + (1000 if cut else 0)))
                 self.end_headers()
                 self.wfile.write(data)
+                if cut:
+                    self.close_connection = True
 
             def log_message(self, *a):
                 pass
@@ -288,13 +291,13 @@ def judge_mod(monkeypatch):
 def test_call_judge_request_and_reply(judge_mod):
     stub = _Stub([_ok("Pass.")])
     try:
-        reply, served, rejected = judge_mod.call_judge("PROMPT", "gpt-6-luna", stub.url + "/", "k-123")
+        reply, served, rejected, error = judge_mod.call_judge("PROMPT", "judge-m", stub.url + "/", "k-123")
     finally:
         stub.close()
-    assert (reply, served, rejected) == ("Pass.", "judge-served", None)
+    assert (reply, served, rejected, error) == ("Pass.", "judge-served", None, None)
     auth, body = stub.requests[0]
     assert auth == "Bearer k-123"
-    assert body == {"model": "gpt-6-luna", "messages": [{"role": "user", "content": "PROMPT"}], "seed": 0}
+    assert body == {"model": "judge-m", "messages": [{"role": "user", "content": "PROMPT"}], "seed": 0}
 
 
 def test_call_judge_retries_outages_and_malformed_replies(judge_mod):
@@ -310,10 +313,64 @@ def test_call_judge_retries_outages_and_malformed_replies(judge_mod):
 def test_call_judge_rejection_is_upstreams_teapot(judge_mod, status):
     stub = _Stub([(status, {"error": "bad request"})])
     try:
-        reply, _, rejected = judge_mod.call_judge("P", "m", stub.url, "k")
+        reply, _, rejected, error = judge_mod.call_judge("P", "m", stub.url, "k")
     finally:
         stub.close()
     assert (reply, rejected) == ("teapot", status) and upstream.parse_verdict(reply) is False
+    assert error == {"message": "bad request"}
+
+
+def test_rejection_error_keeps_the_kind_and_never_a_key(judge_mod):
+    """A wrong judge setting and a request the endpoint will not judge can be told apart afterwards."""
+    key = "k-secret-999"
+    body = {"error": {"message": f"Unsupported parameter: 'seed' (key {key}, sk-proj-AbCdEf123456)" + " and more" * 40,
+                      "type": "invalid_request_error", "param": "seed", "code": 400, "metadata": {"raw": key}}}
+    stub = _Stub([(400, body), (422, b"not json"), (400, {"error": {"message": True}})])
+    try:
+        first = judge_mod.call_judge("P", "m", stub.url, key)
+        second = judge_mod.call_judge("P", "m", stub.url, key)
+        third = judge_mod.call_judge("P", "m", stub.url, key)
+    finally:
+        stub.close()
+    assert first[:3] == ("teapot", None, 400)
+    assert first[3]["type"] == "invalid_request_error" and first[3]["param"] == "seed" and first[3]["code"] == "400"
+    assert first[3]["message"].startswith("Unsupported parameter: 'seed'") and len(first[3]["message"]) == 200
+    assert key not in json.dumps(first[3]) and "AbCdEf" not in json.dumps(first[3]) and "metadata" not in first[3]
+    assert second == ("teapot", None, 422, None) and third == ("teapot", None, 400, None)
+    for raw in (b"", b"[1]", b'"text"', b"[" * 200_000):
+        assert judge_mod.rejection_error(raw, key) is None
+
+
+def test_rejection_error_keeps_the_providers_reason_from_the_metadata(judge_mod):
+    """OpenRouter's own message is the same for every provider rejection; the reason is in error.metadata."""
+    key = "sk-or-v1-0123456789abcdef0123456789abcdef"
+    def body(raw):
+        return {"error": {"code": 400, "message": "Provider returned error",
+                          "metadata": {"provider_name": "Google", "raw": raw, "other": key}}}
+    seed = judge_mod.rejection_error(json.dumps(body('{"error": "Unsupported parameter: seed"}')).encode(), key)
+    blocked = judge_mod.rejection_error(json.dumps(body({"error": {"status": "content blocked " + key.upper()}})).encode(), key)
+    assert seed == {"code": "400", "message": "Provider returned error", "provider_name": "Google",
+                    "raw": '{"error": "Unsupported parameter: seed"}'}
+    assert blocked["raw"].startswith('{"error": {"status": "content blocked [redacted]') and seed != blocked
+    for text in (json.dumps(seed), json.dumps(blocked)):
+        assert key.lower() not in text.lower() and "other" not in text
+
+
+def test_without_key_removes_the_key_in_any_case_and_its_pieces(judge_mod):
+    key = "Zq7-Lm2_Xp9Rt4Vb"  # 16 characters, not shaped like a token
+    for leaked in (key, key.upper(), key.lower(), key[:13], key[2:], "x" + key + "y"):
+        out = judge_mod.without_key(f"bad key {leaked} given", key)
+        assert leaked.lower() not in out.lower() and "[redacted]" in out, out
+    assert judge_mod.without_key("Unsupported parameter: 'seed'", key) == "Unsupported parameter: 'seed'"
+    assert judge_mod.without_key("no key", "") == "no key"
+
+
+def test_call_judge_counts_a_cut_off_error_body_as_a_rejection(judge_mod):
+    stub = _Stub([(400, ("cut", b'{"error": {"message": "Unsupp'))])
+    try:
+        assert judge_mod.call_judge("P", "m", stub.url, "k") == ("teapot", None, 400, None)
+    finally:
+        stub.close()
 
 
 @pytest.mark.parametrize("script", [[(401, {"error": "bad key"})], [(500, {})] * 6])
@@ -345,6 +402,7 @@ def test_judge_main_records_served_model_and_never_the_key(tmp_path, monkeypatch
     assert "k-secret-999" not in report
     rules = json.loads(report)["rules"]
     assert rules[0]["served_model"] == "judge-served" and rules[1]["rejected_status"] == 400
+    assert rules[0]["rejected_error"] is None and rules[1]["rejected_error"] == {"message": "key [redacted] rejected"}
 
 
 def test_request_timeout_is_the_same_everywhere():
@@ -394,7 +452,7 @@ def test_judge_keeps_line_endings_as_written(tmp_path, monkeypatch):
     (tmp_path / "translation.txt").write_bytes("řádek 1\r\nřádek 2\r\n".encode())
     judge = _load_judge()
     seen = []
-    monkeypatch.setattr(judge, "call_judge", lambda p, *a: (seen.append(p), ("pass", "m", None))[1])
+    monkeypatch.setattr(judge, "call_judge", lambda p, *a: (seen.append(p), ("pass", "m", None, None))[1])
     judge.main(["--translation", str(tmp_path / "translation.txt"), "--item", str(tmp_path / "item.json"),
                 "--report", str(tmp_path / "score.json"), "--reward", str(tmp_path / "reward.txt")])
     assert json.loads((tmp_path / "score.json").read_text())["translation"] == "řádek 1\r\nřádek 2\r"

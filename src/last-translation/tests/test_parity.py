@@ -423,12 +423,14 @@ def test_cli_refuses_a_score_file_of_another_item_or_another_upstream_commit(tmp
     score.write_text(saved)
     _rewrite(score, lambda r: r.update(id=9999))
     done = _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json")
-    assert done.returncode != 0 and "score.json is for item 9999" in done.stdout + done.stderr
+    assert done.returncode != 0 and "score.json is for item 9999, the" in done.stdout + done.stderr
     assert not (tmp_path / "m.json").exists()
 
 
 def _reject(rule: dict) -> None:
-    rule.update(reply="teapot", rejected_status=400)
+    rule.update(reply="teapot", rejected_status=400,
+                rejected_error={"type": "invalid_request_error", "param": "seed", "message": "Unsupported parameter",
+                                "provider_name": "Google"})
     rule["pass"] = False
 
 
@@ -449,6 +451,9 @@ def test_cli_refuses_a_run_with_a_rejected_judge_request(tmp_path, ids):
     _rewrite(Path(harbors[1]) / "ltbv1-1__1" / "verifier" / "score.json", _reject_all)
     done = _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json")
     assert "the judge endpoint rejected 1 of 2 requests" in done.stdout and "items 1" in done.stdout
+    # what the endpoint said is shown, so the kind of rejection can be told
+    assert ("1 x HTTP 400: type 'invalid_request_error', param 'seed', message 'Unsupported parameter', "
+            "provider_name 'Google'") in done.stdout
     assert done.returncode == 1 and "the run is not accepted" in done.stdout and not (tmp_path / "m.json").exists()
     done = _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json", extra=accept)
     assert done.returncode == 0 and "counted as failed rules" in done.stdout and (tmp_path / "m.json").exists()
@@ -525,6 +530,24 @@ def test_cli_incomplete_run_lists_the_missing_items(tmp_path, ids):
     done = _cli(tmp_path, ids, originals, harbors)
     assert done.returncode == 1 and "NOT COMPLETE, without a score: 2" in done.stdout
     assert "attempt not counted: 2: no score from the verifier" in done.stdout
+
+
+def test_cli_names_a_missing_or_empty_id_list(tmp_path, ids):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False)), ((True, True), (True, True))])
+    done = _cli(tmp_path, tmp_path / "none.txt", originals, harbors)
+    assert done.returncode == 2 and "does not exist" in done.stderr and "Traceback" not in done.stderr
+    (tmp_path / "empty.txt").write_text("# no ids\n")
+    done = _cli(tmp_path, tmp_path / "empty.txt", originals, harbors)
+    assert done.returncode == 2 and "no item ids" in done.stderr and "Traceback" not in done.stderr
+
+
+def test_cli_shows_a_rejection_without_recorded_error_text(tmp_path, ids):
+    originals, harbors = _sides(tmp_path, [((False, False), (False, False)), ((False, True), (False, True))])
+    score = Path(harbors[1]) / "ltbv1-1__1" / "verifier" / "score.json"
+    _rewrite(score, _reject_all)
+    _rewrite(score, lambda r: [rule.pop("rejected_error") for rule in r["rules"]])
+    done = _cli(tmp_path, ids, originals, harbors)
+    assert "1 x HTTP 400: no error text recorded" in done.stdout and done.returncode == 1
 
 
 def test_id_lists():

@@ -20,20 +20,20 @@
       {
         "split": "LTBv1-eval",
         "adapted_benchmark_size": 911,
-        "parity_benchmark_size": 150,
-        "parity_sampling_rate": 0.1647,
+        "parity_benchmark_size": 70,
+        "parity_sampling_rate": 0.0768,
         "registry_benchmark_size": null,
         "added_agents": [
-          "ltb-direct@1.0.0"
+          "None"
         ],
         "parity_matching_agents": [
-          "TBD"
+          "codex@0.171.0+openai/deepseek-v4.1-flash"
         ],
         "parity_unmatching_agents": [
-          "TBD"
+          "None"
         ],
-        "parity_costs": null,
-        "notes": "WIP: parity not run yet. Plan: ltb-direct@1.0.0 (Harbor port of upstream's single translation call) with openai/gpt-6-luna, judge gpt-6-luna on both sides, 150-item parity split stratified by language pair (parity/parity_ids.txt), 5 runs per side."
+        "parity_costs": "$8",
+        "notes": "All 911 LTBv1-eval items are adapted. Parity: Codex CLI 0.171.0 with openai/deepseek-v4.1-flash (reasoning effort high) on both sides, judge google/gemini-3.8-flash on OpenRouter, 70 items (one from each of 70 language pairs), 3 runs per side; upstream has no agent, so the original side is a fork of upstream (https://github.com/gloriaowowo/last-translation-benchmark/tree/dc3a9b9805e4d444d558e796e2b918cdc6c0cba0, branch harbor-parity; upstream code unchanged) whose agents/ runner runs Codex and scores with upstream's verification prompt and parser. Pass rate: original 13.33 ± 1.26, Harbor 12.38 ± 1.26; the run ranges overlap. The agent reaches a single-model relay with a run token, and the judge has its own key (harbor-framework/harbor#4838). During the runs the provider changed the served model snapshot and capped output at 8,192 tokens, and three interruptions were resumed; details and sensitivity checks are in the README. Oracle: 890 of 911; the judge fails one rule of the human reference on 21 items (listed in the README). parity_costs: about $8 at list prices (provider price unknown), details in the README. The references are public, so the agent phase has no network; Harbor allows the model endpoint for an installed agent."
       }
     ]
   }

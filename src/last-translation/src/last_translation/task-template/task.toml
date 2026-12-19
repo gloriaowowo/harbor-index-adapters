@@ -20,13 +20,13 @@ timeout_sec = 900.0
 
 [verifier]
 environment_mode = "separate"
-# worst case for this item: each rule's judge call up to 6 attempts of 600 s plus backoff
+# worst case for this item: each rule's judge call up to 6 attempts of 120 s plus backoff
 timeout_sec = {verifier_timeout_sec}
 
 [verifier.env]
 OPENAI_API_KEY = "${OPENAI_API_KEY}"
 OPENAI_BASE_URL = "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
-LTB_JUDGE_MODEL = "${LTB_JUDGE_MODEL:-gpt-6-luna}"
+LTB_JUDGE_MODEL = "${LTB_JUDGE_MODEL}"
 
 [environment]
 build_timeout_sec = 600.0

@@ -33,11 +33,12 @@ OUTPUT_PATH = "/app/output/translation.txt"
 ANSWER_HEADING = "## Where to write the answer"
 SPLITS = ("full", "parity", "sanity")
 SAMPLE_SEED = 20261127
-PARITY_SIZE = 150
+PARITY_SIZE = 70
 SANITY_SIZE = 6
-# Per-request timeout on every path (Harbor agent, Harbor judge, original-side runner);
-# the OpenAI SDK's default. A call that times out is an outage and is retried.
-REQUEST_TIMEOUT_SEC = 600
+# Per-request timeout of a judge call (Harbor's verifier and the original-side runner).
+# A judge call sends about 130 tokens and gets a one-word reply; in the parity runs
+# all rules of an item were judged within 50 s. A call that times out is an outage and is retried.
+REQUEST_TIMEOUT_SEC = 120
 JUDGE_ATTEMPTS = 6  # tests/judge.py MAX_ATTEMPTS (unit-tested)
 
 
@@ -46,6 +47,8 @@ def verifier_timeout_sec(n_rules: int) -> float:
     per_rule = JUDGE_ATTEMPTS * REQUEST_TIMEOUT_SEC + sum(min(60, 2**a) for a in range(JUDGE_ATTEMPTS))
     return float(n_rules * per_rule + 60)
 TEMPLATE_DIR = Path(__file__).parent / "task-template"
+# The parity and sanity splits, one item id per line (in the adapter folder's parity/).
+ID_LISTS = {split: Path(__file__).resolve().parents[2] / "parity" / f"{split}_ids.txt" for split in ("parity", "sanity")}
 
 
 @dataclass(frozen=True)
@@ -136,10 +139,15 @@ def stratified_sample(items: list[Item], size: int, seed: int = SAMPLE_SEED) -> 
 def select(items: list[Item], split: str) -> list[Item]:
     if split == "full":
         return items
-    if split == "parity":
-        return stratified_sample(items, PARITY_SIZE)
-    if split == "sanity":
-        return stratified_sample(items, SANITY_SIZE, seed=SAMPLE_SEED + 1)
+    if split in ID_LISTS:
+        # The id list file is the split: the original-side runner reads the same file.
+        # (stratified_sample is how the lists were drawn; a unit test keeps them equal.)
+        by_id = {it.id: it for it in items}
+        ids = read_id_list(ID_LISTS[split])
+        missing = [i for i in ids if i not in by_id]
+        if missing:
+            raise ValueError(f"{ID_LISTS[split]}: not LTBv1-eval items: {missing}")
+        return [by_id[i] for i in ids]
     raise ValueError(f"unknown split {split!r}; choose from {SPLITS}")
 
 
@@ -220,10 +228,15 @@ def generate(
 
 def read_id_list(path: Path) -> list[int]:
     """Item ids from a list file: one id per line; blank lines and # comments skipped."""
+    if not path.is_file():
+        raise FileNotFoundError(f"{path}: id list not found (the parity and sanity splits are the id lists in "
+                                f"the adapter folder's parity/; run from a checkout of the adapter)")
     ids = [int(line.split("#", 1)[0]) for line in path.read_text(encoding="utf-8").splitlines()
            if line.split("#", 1)[0].strip()]
     if len(set(ids)) != len(ids):
         raise ValueError(f"{path}: an id appears more than once")
+    if not ids:
+        raise ValueError(f"{path}: no item ids")
     return ids
 
 

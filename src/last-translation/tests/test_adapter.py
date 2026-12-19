@@ -142,8 +142,12 @@ def test_eval_items(items):
 def test_splits_are_fixed_and_match_the_id_lists(items):
     parity = adapter.select(items, "parity")
     sanity = adapter.select(items, "sanity")
+    assert adapter.ID_LISTS == {"parity": ROOT / "parity" / "parity_ids.txt", "sanity": ROOT / "parity" / "sanity_ids.txt"}
     assert [it.id for it in parity] == adapter.read_id_list(ROOT / "parity" / "parity_ids.txt")
     assert [it.id for it in sanity] == adapter.read_id_list(ROOT / "parity" / "sanity_ids.txt")
+    # how the lists were drawn
+    assert parity == adapter.stratified_sample(items, adapter.PARITY_SIZE)
+    assert sanity == adapter.stratified_sample(items, adapter.SANITY_SIZE, seed=adapter.SAMPLE_SEED + 1)
     assert len(parity) == adapter.PARITY_SIZE and len(sanity) == adapter.SANITY_SIZE
     pairs = {it.pair for it in items}
     if len(pairs) <= adapter.PARITY_SIZE:
@@ -182,19 +186,6 @@ def test_write_task(tmp_path):
     adapter.check_task_ids([task])
 
 
-def test_instruction_round_trip_in_parity_agent():
-    pytest.importorskip("harbor")
-    from last_translation.parity_agent import (
-        build_request,
-        upstream_prompt_from_instruction,
-    )
-
-    prompt = upstream_prompt_from_instruction(adapter.instruction_text(ITEM))
-    assert prompt == upstream.translation_prompt(ITEM.source_text, "German", "Czech", "informal")
-    assert build_request("openai/gpt-6-luna", prompt) == {
-        "model": "gpt-6-luna", "messages": [{"role": "user", "content": prompt}], "seed": 0}
-
-
 # --- verifier ----------------------------------------------------------------
 
 def _run_judge(tmp_path, translation: str | None, replies, monkeypatch):
@@ -216,6 +207,7 @@ def _run_judge(tmp_path, translation: str | None, replies, monkeypatch):
 
     monkeypatch.setattr(judge, "call_judge", fake)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LTB_JUDGE_MODEL", "judge-m")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example/v1/")
     code = judge.main(["--translation", str(tr), "--item", str(tmp_path / "item.json"),
                        "--report", str(tmp_path / "score.json"), "--reward", str(tmp_path / "reward.txt")])
@@ -341,6 +333,7 @@ def test_judge_main_records_served_model_and_never_the_key(tmp_path, monkeypatch
         "id": 42, "source_text": "s", "source_lang": "German", "target_lang": "Czech", "verification_rules": ["a", "b"]}))
     (tmp_path / "t.txt").write_text("x")
     monkeypatch.setenv("OPENAI_API_KEY", "k-secret-999")
+    monkeypatch.setenv("LTB_JUDGE_MODEL", "judge-m")
     monkeypatch.setenv("OPENAI_BASE_URL", stub.url)
     try:
         code = judge_mod.main(["--translation", str(tmp_path / "t.txt"), "--item", str(tmp_path / "item.json"),
@@ -366,6 +359,33 @@ def test_verifier_time_limit_covers_every_rule(tmp_path):
     limit = tomllib.loads((task / "task.toml").read_text())["verifier"]["timeout_sec"]
     worst_per_rule = adapter.JUDGE_ATTEMPTS * adapter.REQUEST_TIMEOUT_SEC + sum(min(60, 2**a) for a in range(6))
     assert limit > len(ITEM.rules) * worst_per_rule
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_judge_without_a_model_name_writes_no_reward(tmp_path, monkeypatch, value):
+    """No silent default judge: an unset or empty LTB_JUDGE_MODEL is a verifier error, even for an empty answer."""
+    _run_judge(tmp_path, "x", ["pass", "pass"], monkeypatch)
+    for name in ("score.json", "reward.txt"):
+        (tmp_path / name).unlink()
+    if value is None:
+        monkeypatch.delenv("LTB_JUDGE_MODEL")
+    else:
+        monkeypatch.setenv("LTB_JUDGE_MODEL", value)
+    for answer in ("x", ""):
+        (tmp_path / "translation.txt").write_text(answer)
+        code = _load_judge().main(["--translation", str(tmp_path / "translation.txt"), "--item", str(tmp_path / "item.json"),
+                                   "--report", str(tmp_path / "score.json"), "--reward", str(tmp_path / "reward.txt")])
+        assert code == 2 and not (tmp_path / "reward.txt").exists() and not (tmp_path / "score.json").exists()
+    template = (ROOT / "src" / "last_translation" / "task-template" / "task.toml").read_text()
+    assert 'LTB_JUDGE_MODEL = "${LTB_JUDGE_MODEL}"' in template  # Harbor refuses to start when it is unset
+
+
+def test_id_list_must_exist_and_hold_ids(tmp_path):
+    with pytest.raises(FileNotFoundError, match="id list not found"):
+        adapter.read_id_list(tmp_path / "parity_ids.txt")
+    (tmp_path / "ids.txt").write_text("# nothing\n\n")
+    with pytest.raises(ValueError, match="no item ids"):
+        adapter.read_id_list(tmp_path / "ids.txt")
 
 
 def test_judge_keeps_line_endings_as_written(tmp_path, monkeypatch):

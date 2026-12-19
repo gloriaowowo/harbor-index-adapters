@@ -7,8 +7,8 @@ requires-python = ">=3.13"
 dependencies = []
 
 [project.optional-dependencies]
-# Parity agent (last_translation.parity_agent) and the original-side runner.
-parity = ["harbor[daytona]==0.27.0", "openai==2.43.0"]
+# Harbor, to run the jobs and the parity collector.
+parity = ["harbor==0.28.0"]
 
 [project.scripts]
 last-translation = "last_translation.main:main"

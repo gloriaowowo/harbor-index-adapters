@@ -4,7 +4,7 @@
 #   (from the repository root)
 #   export OPENAI_API_KEY=...          # key for the judge endpoint
 #   export OPENAI_BASE_URL=...         # OpenAI-compatible endpoint (default https://api.openai.com/v1)
-#   export LTB_JUDGE_MODEL=gpt-6-luna  # judge model (default gpt-6-luna)
+#   export LTB_JUDGE_MODEL=...         # judge model name at that endpoint (required, no default)
 #   harbor run -c src/last-translation/run_last-translation.yaml
 jobs_dir: jobs
 n_attempts: 1

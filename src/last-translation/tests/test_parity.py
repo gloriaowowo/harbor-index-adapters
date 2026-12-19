@@ -1,483 +1,544 @@
-"""Parity tooling tests: the original-side runner and the collector, on synthetic data."""
+"""Tests for parity/collect_parity.py: fork runs vs. Harbor Codex jobs, on synthetic folders."""
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
+import subprocess
+import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from last_translation.adapter import Item
-from last_translation.upstream import UPSTREAM_COMMIT, verify_prompt
+from last_translation.adapter import read_id_list
+from last_translation.upstream import HF_REVISION, UPSTREAM_COMMIT, parse_verdict
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "parity" / "collect_parity.py"
+spec = importlib.util.spec_from_file_location("ltb_collect_parity", SCRIPT)
+cp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cp)
+
+BASE = "https://api.example/v1"
+JUDGE = "gemini-3.8-flash"
 
 
-def _load(name: str):
-    spec = importlib.util.spec_from_file_location(f"ltb_{name}", ROOT / "parity" / f"{name}.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-run_original = _load("run_original")
-collect = _load("collect_parity")
-
-ITEM = Item(id=7, source_text="src", source_lang="German", target_lang="Czech", source_instructions=None,
-            rules=("r1", "r2"), reference="ref")
-
-
-class FakeClient:
-    """chat.completions.create returning scripted replies; records the requests."""
-
-    def __init__(self, replies):
-        self.replies, self.requests = list(replies), []
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
-
-    def _create(self, **kwargs):
-        self.requests.append(kwargs)
-        content = self.replies.pop(0)
-        if isinstance(content, Exception):
-            raise content
-        return SimpleNamespace(model=kwargs["model"] + "-served",
-                               choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
-
-
-# --- run_original ------------------------------------------------------------
-
-def test_run_item_sends_upstream_requests():
-    client = FakeClient(["Překlad\n", "pass", "fail"])
-    rec = run_original.run_item(client, ITEM, "gpt-6-luna", "judge-x")
-    assert client.requests[0]["seed"] == 0 and client.requests[0]["model"] == "gpt-6-luna"
-    assert client.requests[0]["messages"][0]["content"].startswith("Translate the following text from German to Czech.")
-    assert client.requests[1]["messages"] == [{"role": "user", "content": verify_prompt("src", "Překlad", "r1")}]
-    assert rec["translation"] == "Překlad" and rec["pass"] is False
-    assert [r["pass"] for r in rec["rules"]] == [True, False]
-    assert rec["served_model"] == "gpt-6-luna-served" and rec["judge_served_models"] == ["judge-x-served"]
-
-
-def test_run_item_none_reply_is_empty_translation_without_judge_calls():
-    client = FakeClient([None])
-    rec = run_original.run_item(client, ITEM, "m", "j")
-    assert rec["translation"] == "" and rec["translation_was_none"] and rec["pass"] is False
-    assert len(client.requests) == 1 and all(r["reply"] is None for r in rec["rules"])
-
-
-def test_run_item_doomloop_becomes_teapot():
-    client = FakeClient(["ab" * 5000, "fail", "fail"])
-    assert run_original.run_item(client, ITEM, "m", "j")["translation"] == '"teapot"'
-
-
-def _status_error(status: int, text: str = "error"):
-    import httpx
-    import openai
-
-    response = httpx.Response(status, request=httpx.Request("POST", "http://stub/v1/chat/completions"))
-    cls = {400: openai.BadRequestError, 401: openai.AuthenticationError, 404: openai.NotFoundError,
-           422: openai.UnprocessableEntityError, 429: openai.RateLimitError}.get(status, openai.InternalServerError)
-    return cls(text, response=response, body=None)
-
-
-def test_call_llm_retries_then_fails(monkeypatch):
-    monkeypatch.setattr(run_original.time, "sleep", lambda s: None)
-    client = FakeClient([RuntimeError("connection reset")] * run_original.MAX_ATTEMPTS)
-    with pytest.raises(run_original.CallFailed):
-        run_original.call_llm(client, "m", "p")
-    client = FakeClient([_status_error(429), _status_error(502), "ok text"])
-    assert run_original.call_llm(client, "m", "p") == ("ok text", "m-served")
-
-
-@pytest.mark.parametrize("status", [400, 422])
-def test_call_llm_rejection_is_upstreams_teapot(status):
-    client = FakeClient([_status_error(status)])
-    assert run_original.call_llm(client, "m", "p") == ("teapot", None)
-    assert len(client.requests) == 1
-
-
-def test_call_llm_key_error_is_not_retried_and_key_is_scrubbed(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-123456789")
-    client = FakeClient([_status_error(401, "Incorrect API key sk-secret-123456789")])
-    with pytest.raises(run_original.CallFailed) as err:
-        run_original.call_llm(client, "m", "p")
-    assert len(client.requests) == 1 and "sk-secret-123456789" not in str(err.value)
-
-
-def test_run_item_rejected_translation_is_judged():
-    client = FakeClient([_status_error(400), "fail", "fail"])
-    rec = run_original.run_item(client, ITEM, "m", "j")
-    assert rec["translation"] == "teapot" and len(client.requests) == 3
-
-
-def _main_args(tmp_path, data, ids, model="m"):
-    return ["--data", str(data), "--ids", str(ids), "--model", model, "--judge-model", "j",
-            "--out", str(tmp_path / "run"), "--rerun-failed"]
-
-
-def test_main_resume_checks_settings_and_drops_cut_off_line(tmp_path, monkeypatch):
-    import hashlib as _h
-
-    data = tmp_path / "v1.json"
-    data.write_text("[]")
-    monkeypatch.setattr(run_original, "DATA_SHA256", _h.sha256(b"[]").hexdigest())
-    monkeypatch.setattr(run_original, "eval_items", lambda recs: [ITEM])
-    ids = tmp_path / "ids.txt"
-    ids.write_text("7\n")
-    run = tmp_path / "run"
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.example/v1")
-    monkeypatch.setattr("openai.OpenAI", lambda **kw: FakeClient([_status_error(401)]))
-    assert run_original.main([a for a in _main_args(tmp_path, data, ids) if a != "--rerun-failed"]) == 1
-    (run / "results.jsonl").write_text('{"id": 7, "transl')  # cut off mid-write
-    fake = FakeClient(["Překlad", "pass", "pass"])
-    monkeypatch.setattr("openai.OpenAI", lambda **kw: fake)
-    assert run_original.main(_main_args(tmp_path, data, ids)) == 0
-    recs = [json.loads(x) for x in (run / "results.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [r["id"] for r in recs] == [7] and recs[0]["translation"] == "Překlad"
-    # continuing with another model is refused, and the run's files stay as they were
-    (run / "results.jsonl").write_text((run / "results.jsonl").read_text(encoding="utf-8") + '{"id": 9, "cut',
-                                       encoding="utf-8")
-    before = (run / "results.jsonl").read_bytes(), (run / "settings.json").read_bytes()
-    assert run_original.main(_main_args(tmp_path, data, ids, model="other")) == 2
-    assert ((run / "results.jsonl").read_bytes(), (run / "settings.json").read_bytes()) == before
-
-
-def test_main_resume_after_record_without_newline(tmp_path, monkeypatch):
-    import hashlib as _h
-
-    item8 = Item(id=8, source_text="s8", source_lang="German", target_lang="Czech", source_instructions=None,
-                 rules=("r",), reference="ref")
-    data = tmp_path / "v1.json"
-    data.write_text("[]")
-    monkeypatch.setattr(run_original, "DATA_SHA256", _h.sha256(b"[]").hexdigest())
-    monkeypatch.setattr(run_original, "eval_items", lambda recs: [ITEM, item8])
-    ids = tmp_path / "ids.txt"
-    ids.write_text("7\n8\n")
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.example/v1")
-    # first attempt, one item at a time: item 7 (a line separator in its translation) is scored,
-    # item 8's call is refused (401) and left for --rerun-failed
-    first = FakeClient(["a\u2028b", "pass", "pass", _status_error(401)])
-    monkeypatch.setattr("openai.OpenAI", lambda **kw: first)
-    args = [*_main_args(tmp_path, data, ids), "--workers", "1"]
-    assert run_original.main([a for a in args if a != "--rerun-failed"]) == 1
-    run = tmp_path / "run"
-    # killed after the record but before its newline
-    (run / "results.jsonl").write_bytes((run / "results.jsonl").read_bytes().rstrip(b"\n"))
-    second = FakeClient(["b", "fail"])
-    monkeypatch.setattr("openai.OpenAI", lambda **kw: second)
-    assert run_original.main(args) == 0
-    recs = [json.loads(x) for x in (run / "results.jsonl").read_bytes().split(b"\n") if x]
-    assert [r["id"] for r in recs] == [7, 8] and recs[0]["translation"] == "a\u2028b"
-
-
-def test_main_resume_drops_record_cut_inside_a_character(tmp_path, monkeypatch):
-    import hashlib as _h
-
-    data = tmp_path / "v1.json"
-    data.write_text("[]")
-    monkeypatch.setattr(run_original, "DATA_SHA256", _h.sha256(b"[]").hexdigest())
-    monkeypatch.setattr(run_original, "eval_items", lambda recs: [ITEM])
-    ids = tmp_path / "ids.txt"
-    ids.write_text("7\n")
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.example/v1")
-    monkeypatch.setattr("openai.OpenAI", lambda **kw: FakeClient([_status_error(401)]))
-    assert run_original.main([a for a in _main_args(tmp_path, data, ids) if a != "--rerun-failed"]) == 1
-    run = tmp_path / "run"
-    (run / "results.jsonl").write_bytes('{"id": 7, "translation": "Př'.encode()[:-1])  # half of "ř"
-    monkeypatch.setattr("openai.OpenAI", lambda **kw: FakeClient(["Překlad", "pass", "pass"]))
-    assert run_original.main(_main_args(tmp_path, data, ids)) == 0
-    recs = [json.loads(x) for x in (run / "results.jsonl").read_bytes().split(b"\n") if x]
-    assert [r["translation"] for r in recs] == ["Překlad"]
-
-
-def test_main_resume_without_settings_is_refused(tmp_path, monkeypatch):
-    import hashlib as _h
-
-    data = tmp_path / "v1.json"
-    data.write_text("[]")
-    monkeypatch.setattr(run_original, "DATA_SHA256", _h.sha256(b"[]").hexdigest())
-    monkeypatch.setattr(run_original, "eval_items", lambda recs: [ITEM])
-    ids = tmp_path / "ids.txt"
-    ids.write_text("7\n")
-    (tmp_path / "run").mkdir()
-    (tmp_path / "run" / "results.jsonl").write_text("")
-    assert run_original.main(_main_args(tmp_path, data, ids)) == 2
-
-
-# --- collect_parity: synthetic runs -----------------------------------------
-
-IDS = [1, 2, 3, 4]
-RULES = {i: [f"rule {i}a", f"rule {i}b"] for i in IDS}
-PROV = {"upstream_commit": UPSTREAM_COMMIT, "model": "gpt-6-luna", "judge_model": "gpt-6-luna",
-        "api_base": "https://api.example/v1", "openai_version": "2.43.0"}
-
-
-def _ids_file(tmp_path: Path) -> Path:
-    f = tmp_path / "ids.txt"
-    f.write_text("# test ids\n" + "\n".join(map(str, IDS)) + "\n")
-    return f
-
-
-def _rules(i: int, passed: bool, translation: str = "t") -> list[dict]:
+def _report(item: int, translation: str, replies: list, judge_model: str = JUDGE, base: str = BASE,
+            commit: str = UPSTREAM_COMMIT) -> dict:
+    """A score.json as tests/judge.py (Harbor) and agents/judge.py (fork) write it."""
     if translation == "":
-        return [{"rule": r, "reply": None, "pass": False} for r in RULES[i]]
-    return [{"rule": RULES[i][0], "reply": "pass", "pass": True},
-            {"rule": RULES[i][1], "reply": "pass" if passed else "fail", "pass": passed}]
+        rules = [{"rule": f"rule {k}", "reply": None, "pass": False} for k in range(len(replies))]
+    else:
+        rules = [{"rule": f"rule {k}", "reply": r, "pass": parse_verdict(r), "served_model": "judge-served",
+                  "rejected_status": None} for k, r in enumerate(replies)]
+    passed = all(r["pass"] for r in rules)
+    return {"id": item, "judge_model": judge_model, "judge_api_base": base, "upstream_commit": commit,
+            "translation": translation, "rules": rules, "reward": int(passed),
+            "rules_passed": sum(r["pass"] for r in rules), "rules_total": len(rules)}
 
 
-def make_original(tmp_path: Path, name: str, passes: dict[int, bool], ids_file: Path, **prov) -> Path:
-    d = tmp_path / "original" / name
-    d.mkdir(parents=True)
-    settings = {**PROV, **prov, "ids_sha256": hashlib.sha256(ids_file.read_bytes()).hexdigest(),
-                "data_sha256": "x", "n_items": len(IDS)}
-    (d / "settings.json").write_text(json.dumps(settings))
-    lines = [json.dumps({"id": i, "translation": "t", "translation_was_none": False, "served_model": "gpt-6-luna-2026",
-                         "judge_served_models": ["gpt-6-luna-2026"], "rules": _rules(i, p), "pass": p})
-             for i, p in passes.items()]
-    (d / "results.jsonl").write_text("\n".join(lines) + "\n")
-    return d
+# ---------------------------------------------------------------- fork runs
+def _fork(run: Path, rows: list[tuple], network: str = "model-host-only", **config) -> Path:
+    """rows: (item, outcome, answer or None, judge replies); outcome 'api_failure' etc. is unscored."""
+    run.mkdir(parents=True)
+    records = []
+    for item, outcome, answer, replies in rows:
+        case_id = f"ltbv1-{item}"
+        scored = outcome in ("ok", "timeout", "agent_error")
+        attempt = 1 + sum(r["case_id"] == case_id for r in records)
+        record = {"case_id": case_id, "item_id": item, "attempt": attempt, "outcome": outcome, "scored": scored,
+                  "failure": None if outcome == "ok" else "Something", "answer_found": answer is not None,
+                  "pass": None}
+        case_dir = run / case_id
+        if case_dir.exists():
+            case_dir.rename(run / f"{case_id}.attempt{attempt - 1}")
+        case_dir.mkdir()
+        if scored:
+            text = (answer or "").rstrip("\n")
+            report = _report(item, text, replies)
+            report["pass"] = report["reward"] == 1
+            report["served_models"] = ["judge-served"] if text else []
+            record["pass"] = report["pass"]
+            (case_dir / "score.json").write_text(json.dumps(report))
+            if answer is not None:
+                (case_dir / "translation.txt").write_text(answer)
+        (case_dir / "record.json").write_text(json.dumps(record))
+        records.append(record)
+    run_config = {"agent": "codex", "version": "0.171.0", "model": "deepseek-v4.1-flash",
+                  "reasoning_effort": "high", "web_search": "disabled", "judge_model": JUDGE,
+                  "judge_api_base": BASE, "upstream_commit": UPSTREAM_COMMIT,
+                  "data": f"zouhar/last-translation-benchmark@{HF_REVISION}/data/v1.json",
+                  "data_revision": HF_REVISION, "data_sha256": "x", "environment": "docker", "network": network,
+                  **config}
+    (run / "run_config.json").write_text(json.dumps(run_config))
+    (run / "results.json").write_text(json.dumps({**run_config, "records": records}))
+    return run
 
 
-def make_job(tmp_path: Path, name: str, passes: dict[int, bool | str], judge_served: str = "gpt-6-luna-2026",
-             **meta_over) -> Path:
-    """passes: item -> True/False (scored) or "api_failure" (agent failed)."""
-    job = tmp_path / "jobs" / name
-    job.mkdir(parents=True)
-    (job / "result.json").write_text(json.dumps({"id": f"job-{name}", "started_at": f"2026-11-28T00:00:0{len(name) % 10}"}))
-    for i, p in passes.items():
-        trial = job / f"ltbv1-{i}__abc"
-        for sub in ("agent", "verifier", "artifacts/app/output"):
-            (trial / sub).mkdir(parents=True)
-        meta = {"agent": "ltb-direct@1.0.0", "harbor_version": "0.27.0", "outcome": "ok",
-                "served_model": "gpt-6-luna-2026", **PROV, **meta_over}
-        meta.pop("judge_model")
-        result = {"id": f"trial-{name}-{i}", "task_name": f"last-translation-benchmark/ltbv1__{i}",
-                  "task_checksum": f"sum{i}", "exception_info": None, "reward_valid": True}
-        if p == "api_failure":
-            meta["outcome"] = "api_failure"
-            result.update(exception_info={"exception_type": "UnknownApiError"}, reward_valid=False)
-        else:
-            (trial / "agent" / "translation.txt").write_text("t")
-            (trial / "artifacts/app/output/translation.txt").write_text("t")
-            rules = [{**r, "served_model": judge_served} for r in _rules(i, p)]
-            (trial / "verifier" / "score.json").write_text(json.dumps({
-                "id": i, "judge_model": PROV["judge_model"], "judge_api_base": PROV["api_base"],
-                "translation": "t", "rules": rules, "reward": 1 if p else 0}))
-            result["verifier_result"] = {"rewards": {"reward": 1.0 if p else 0.0}}
-        (trial / "agent" / "request_meta.json").write_text(json.dumps(meta))
-        (trial / "result.json").write_text(json.dumps(result))
+# -------------------------------------------------------------- Harbor jobs
+def _trial(job: Path, item: int, n: int, answer: str | None, replies: list, exception: str | None = None,
+           message: str = "Command failed (exit 1): if [ -s ~/.nvm/nvm.sh ]; then . ~/.nvm/nvm.sh; fi; "
+                          "CODEX_API_KEY= codex exec --json -- -",
+           started: str = "2026-12-13T05:00:00Z", ran: bool = True, collected: str = "ok",
+           reward: float | None | str = "auto", reward_valid: bool = True, judged: str | None = None,
+           version: str = "0.171.0", model: str = "deepseek-v4.1-flash", checksum: str = "c",
+           judge_model: str = JUDGE, kwargs: dict | None = None, extra_hosts: list | None = None,
+           multipliers: dict | None = None, agent_extra: dict | None = None, env: str = "docker",
+           score: bool = True) -> Path:
+    trial = job / f"ltbv1-{item}__{n}"
+    (trial / "verifier").mkdir(parents=True)
+    (trial / "artifacts" / "app" / "output").mkdir(parents=True)
+    (trial / "artifacts" / "manifest.json").write_text(json.dumps(
+        [{"source": "/logs/artifacts", "status": "ok"}, {"source": "/app/output", "status": collected}]))
+    if answer is not None:
+        (trial / "artifacts" / "app" / "output" / "translation.txt").write_text(answer)
+    text = judged if judged is not None else (answer or "").rstrip("\n")
+    report = _report(item, text, replies, judge_model=judge_model)
+    if score:
+        (trial / "verifier" / "score.json").write_text(json.dumps(report))
+    if reward == "auto":
+        reward = float(report["reward"]) if score else None
+    (job / "config.json").write_text(json.dumps({
+        "timeout_multiplier": 1.0, "agent_timeout_multiplier": None, "agent_setup_timeout_multiplier": 5.0,
+        **(multipliers or {}),
+        "environment": {"type": env, "extra_allowed_hosts": []},
+        "agents": [{"name": "codex", "model_name": f"openai/{model}", "extra_allowed_hosts": extra_hosts or [],
+                    "override_timeout_sec": None, "max_timeout_sec": None,
+                    "kwargs": {"version": version, **(kwargs if kwargs is not None else {"reasoning_effort": "high"})},
+                    **(agent_extra or {})}],
+    }))
+    (trial / "result.json").write_text(json.dumps({
+        "task_name": f"last-translation-benchmark/ltbv1__{item}",
+        "task_checksum": checksum,
+        "started_at": started,
+        "agent_info": {"name": "codex", "version": version, "model_info": {"name": model, "provider": "openai"}},
+        "agent_execution": {"started_at": started} if ran else None,
+        "exception_info": {"exception_type": exception, "exception_message": message} if exception else None,
+        "verifier_result": {"rewards": {"reward": reward}} if reward is not None else None,
+        "reward_valid": reward_valid,
+    }))
     return job
 
 
-def _all(v):
-    return {i: v[k] for k, i in enumerate(IDS)} if isinstance(v, list) else {i: v for i in IDS}
+PASS, FAIL = ["pass"], ["fail"]
 
 
-def test_collect_match(tmp_path):
-    ids = _ids_file(tmp_path)
-    o = [make_original(tmp_path, "run_1", _all([True, True, False, False]), ids),
-         make_original(tmp_path, "run_2", _all([True, False, False, False]), ids)]
-    h = [[make_job(tmp_path, "h1", _all([True, True, True, False]))],
-         [make_job(tmp_path, "h2", _all([True, True, False, False]))]]
-    s = collect.collect(ids, o, h)
-    assert s["complete"], s["problems"]
-    assert s["original"]["pass_rate_pct_runs"] == [50.0, 25.0] and s["harbor"]["pass_rate_pct_runs"] == [75.0, 50.0]
-    assert s["parity_match"] is True
+# --------------------------------------------------------------------- Harbor
+def test_harbor_run_uses_each_items_first_counted_trial(tmp_path):
+    job, retry = tmp_path / "run1", tmp_path / "run1-retry"
+    _trial(job, 1, 1, "eins", PASS)
+    _trial(job, 2, 1, "zwei", PASS, exception="ApiOverloadedError")  # API failure: not counted
+    # the retry job fills item 2; it counts even though it started earlier, the run's own job comes first
+    _trial(retry, 2, 2, "zwei", ["Fail."], started="2026-12-13T04:00:00Z")
+    _trial(retry, 1, 2, "eins", FAIL, started="2026-12-13T04:00:00Z")  # item 1 already has a score
+    run = cp.harbor_run([job, retry], [1, 2])
+    assert run["scored"] == {1: True, 2: False}
+    assert run["not_counted"] == ["2: ApiOverloadedError"]
+    assert cp.pass_rate(run, [1, 2]) == 50.0
 
 
-def test_collect_no_overlap(tmp_path):
-    ids = _ids_file(tmp_path)
-    o = [make_original(tmp_path, f"run_{k}", _all(False), ids) for k in (1, 2)]
-    h = [[make_job(tmp_path, f"h{k}", _all(True))] for k in (1, 2)]
-    s = collect.collect(ids, o, h)
-    assert s["complete"] and s["ranges_overlap"] is False and not s["parity_match"]
+@pytest.mark.parametrize("exception,counted", [
+    ("AgentTimeoutError", True),
+    ("NonZeroAgentExitCodeError", True),
+    ("ContextWindowExceededError", True),
+    ("OutputTokenExceededError", True),
+    ("AgentSafetyRefusalError", True),
+    ("ApiRateLimitError", False),       # Harbor's error patterns: an outage, run again
+    ("NetworkConnectionError", False),
+    ("AgentAuthenticationError", False),
+    ("RuntimeError", False),            # sandbox failure
+    ("AgentSetupTimeoutError", False),  # install ran out of time
+    ("VerifierTimeoutError", False),    # judge unreachable
+    ("RewardFileNotFoundError", False),
+])
+def test_which_harbor_failures_count(tmp_path, exception, counted):
+    _trial(tmp_path / "job", 1, 1, "eins", FAIL, exception=exception)
+    assert (1 in cp.harbor_run([tmp_path / "job"], [1])["scored"]) is counted
 
 
-def test_collect_retry_job_fills_failed_item(tmp_path):
-    ids = _ids_file(tmp_path)
-    o = [make_original(tmp_path, f"run_{k}", _all(True), ids) for k in (1, 2)]
-    first = make_job(tmp_path, "h1", {**_all(True), 3: "api_failure"})
-    retry = make_job(tmp_path, "h1-retry", {3: True})
-    s = collect.collect(ids, o, [[first, retry], [make_job(tmp_path, "h2", _all(True))]])
-    assert s["complete"], s["problems"]
-    assert s["harbor"]["pass_rate_pct_runs"] == [100.0, 100.0]
+def test_a_failure_before_the_launch_does_not_count(tmp_path):
+    _trial(tmp_path / "a", 1, 1, None, FAIL, exception="NonZeroAgentExitCodeError",
+           message="Command failed (exit 1): mkdir -p /tmp/codex-secrets /logs/agent")
+    assert cp.harbor_run([tmp_path / "a"], [1])["not_counted"] == ["1: a step before the agent's launch failed"]
 
 
-def test_collect_incomplete_cases(tmp_path):
-    ids = _ids_file(tmp_path)
-    o = [make_original(tmp_path, "run_1", _all(True), ids),
-         make_original(tmp_path, "run_2", {1: True, 2: True, 3: True}, ids)]  # item 4 missing
-    h = [[make_job(tmp_path, "h1", _all(True))], [make_job(tmp_path, "h2", _all(True), model="other-model")]]
-    s = collect.collect(ids, o, h)
-    assert not s["complete"] and not s["parity_match"]
-    text = " ".join(s["problems"])
-    assert "1 of 4 items not scored" in text and "did not use one and the same" in text
+@pytest.mark.parametrize("answer", [None, "", "\n"])
+def test_missing_or_empty_answer_is_a_fail_on_both_sides(tmp_path, answer):
+    _trial(tmp_path / "job", 1, 1, answer, FAIL * 2)
+    harbor = cp.harbor_run([tmp_path / "job"], [1])
+    assert harbor["scored"] == {1: False} and harbor["no_answer"] == [1]
+    _fork(tmp_path / "orig", [(1, "agent_error", answer, FAIL * 2)])
+    original = cp.original_run(tmp_path / "orig", [1])
+    assert original["scored"] == {1: False} and original["no_answer"] == [1]
 
 
-def test_collect_rejects_a_verdict_that_is_not_upstreams_reading(tmp_path):
-    ids = _ids_file(tmp_path)
-    d = make_original(tmp_path, "run_1", _all(True), ids)
-    lines = (d / "results.jsonl").read_text().splitlines()
-    rec = json.loads(lines[0])
-    rec["rules"][0]["reply"] = "fail"  # still marked pass
-    lines[0] = json.dumps(rec)
-    (d / "results.jsonl").write_text("\n".join(lines) + "\n")
-    with pytest.raises(collect.DataError):
-        collect.collect(ids, [d, make_original(tmp_path, "run_2", _all(True), ids)],
-                        [[make_job(tmp_path, "h1", _all(True))], [make_job(tmp_path, "h2", _all(True))]])
+@pytest.mark.parametrize("trial,why", [
+    ({"ran": False}, "the agent did not run"),
+    ({"collected": "failed"}, "the answer folder was not collected from the sandbox"),
+    ({"score": False}, "no score from the verifier"),
+    ({"reward_valid": False}, "reward marked invalid"),
+    ({"reward": None}, "Harbor's reward and the score file disagree"),
+    ({"reward": 1.0}, "Harbor's reward and the score file disagree"),
+    ({"judged": "something else"}, "the verifier judged a different text than the collected answer file"),
+])
+def test_harbor_trials_that_failed_around_the_agent_do_not_count(tmp_path, trial, why):
+    _trial(tmp_path / "job", 1, 1, "eins", FAIL, **trial)
+    run = cp.harbor_run([tmp_path / "job"], [1])
+    assert run["scored"] == {} and run["not_counted"] == [f"1: {why}"]
 
 
-def test_collect_harbor_answer_file_must_be_the_agent_reply(tmp_path):
-    ids = _ids_file(tmp_path)
-    o = [make_original(tmp_path, f"run_{k}", _all(True), ids) for k in (1, 2)]
-    job = make_job(tmp_path, "h1", _all(True))
-    (next(job.glob("ltbv1-2__*")) / "artifacts/app/output/translation.txt").write_text("changed")
-    s = collect.collect(ids, o, [[job], [make_job(tmp_path, "h2", _all(True))]])
-    assert not s["complete"]
-    assert "not the reply the agent recorded" in " ".join(s["problems"])
+def test_trailing_newlines_of_the_answer_are_not_judged(tmp_path):
+    _trial(tmp_path / "job", 1, 1, "eins\r\nzwei\n\n", PASS)
+    assert cp.harbor_run([tmp_path / "job"], [1])["scored"] == {1: True}
 
 
-def test_collect_exit_codes(tmp_path):
-    ids = _ids_file(tmp_path)
-    o = [str(make_original(tmp_path, f"run_{k}", _all(True), ids)) for k in (1, 2)]
-    h = [str(make_job(tmp_path, f"h{k}", _all(True))) for k in (1, 2)]
-    assert collect.main(["--ids", str(ids), "--original", *o, "--harbor", *h,
-                         "--json", str(tmp_path / "s.json"), "--export-dir", str(tmp_path / "exp")]) == 0
-    assert json.loads((tmp_path / "s.json").read_text())["parity_match"] is True
-    assert len(list((tmp_path / "exp").glob("result_*_trial*.json"))) == 4
-    assert collect.main(["--ids", str(ids), "--original", o[0], "--harbor", h[0]]) == 1
+def test_extra_hosts_are_refused(tmp_path):
+    _trial(tmp_path / "job", 1, 1, "eins", PASS, extra_hosts=["www.deepl.com"])
+    with pytest.raises(SystemExit, match="could also reach www.deepl.com"):
+        cp.harbor_run([tmp_path / "job"], [1])
 
 
-def test_collect_judge_served_model_checked_on_both_sides(tmp_path):
-    ids = _ids_file(tmp_path)
-    o = [make_original(tmp_path, f"run_{k}", _all(True), ids) for k in (1, 2)]
-    h = [[make_job(tmp_path, "h1", _all(True))], [make_job(tmp_path, "h2", _all(True), judge_served="other-judge")]]
-    s = collect.collect(ids, o, h)
-    assert not s["complete"] and "more than one judge model name" in " ".join(s["problems"])
+def test_changed_agent_time_limit_is_a_problem_and_a_longer_install_is_not(tmp_path):
+    _trial(tmp_path / "a", 1, 1, "eins", PASS, multipliers={"agent_setup_timeout_multiplier": 10.0})
+    assert cp.harbor_run([tmp_path / "a"], [1])["problems"] == []
+    _trial(tmp_path / "b", 1, 1, "eins", PASS, multipliers={"agent_timeout_multiplier": 2.0})
+    assert "changed time limits" in cp.harbor_run([tmp_path / "b"], [1])["problems"][0]
+    _trial(tmp_path / "c", 1, 1, "eins", PASS, agent_extra={"override_timeout_sec": 3600})
+    assert "changed time limits" in cp.harbor_run([tmp_path / "c"], [1])["problems"][0]
+    _trial(tmp_path / "d", 1, 1, "eins", PASS, kwargs={"reasoning_effort": "high", "web_search": "live"})
+    assert "web search" in cp.harbor_run([tmp_path / "d"], [1])["problems"][0]
 
 
-def test_collect_trial_with_error_needs_harbors_reward(tmp_path):
-    ids = _ids_file(tmp_path)
-    o = [make_original(tmp_path, f"run_{k}", _all(True), ids) for k in (1, 2)]
-    job = make_job(tmp_path, "h1", _all(True))
-    res = next(job.glob("ltbv1-3__*")) / "result.json"
-    rec = json.loads(res.read_text())
-    rec.update(exception_info={"exception_type": "RuntimeError"}, reward_valid=False)
-    rec.pop("verifier_result")
-    res.write_text(json.dumps(rec))
-    s = collect.collect(ids, o, [[job], [make_job(tmp_path, "h2", _all(True))]])
-    assert not s["complete"] and "no reward recorded by Harbor" in " ".join(s["problems"])
-    rec["verifier_result"] = {"rewards": {"reward": 1.0}}
-    res.write_text(json.dumps(rec))
-    s = collect.collect(ids, o, [[job], [make_job(tmp_path, "h2b", _all(True))]])
-    assert s["complete"] and s["warnings"]
+def test_retry_job_with_other_settings_is_refused(tmp_path):
+    _trial(tmp_path / "a", 1, 1, "eins", PASS)
+    _trial(tmp_path / "b", 2, 1, "zwei", PASS, kwargs={"reasoning_effort": "low"})
+    with pytest.raises(cp.DataError, match="different settings"):
+        cp.harbor_run([tmp_path / "a", tmp_path / "b"], [1, 2])
 
 
-def test_collect_cut_off_last_line_is_unscored(tmp_path):
-    ids = _ids_file(tmp_path)
-    d = make_original(tmp_path, "run_1", {1: True, 2: True, 3: True}, ids)
-    with (d / "results.jsonl").open("a") as fh:
-        fh.write('{"id": 4, "tra')
-    s = collect.collect(ids, [d, make_original(tmp_path, "run_2", _all(True), ids)],
-                        [[make_job(tmp_path, "h1", _all(True))], [make_job(tmp_path, "h2", _all(True))]])
-    assert not s["complete"] and "1 of 4 items not scored" in " ".join(s["problems"])
+# ------------------------------------------------------------ rule re-checks
+@pytest.mark.parametrize("side", ["harbor", "original"])
+@pytest.mark.parametrize("tamper,match", [
+    (lambda r: r["rules"][0].update({"pass": True}), "not upstream's reading"),
+    (lambda r: r.update({"reward": 1, "pass": True}), "item verdict disagrees|disagree"),
+    (lambda r: r["rules"][0].update({"reply": "fail"}) if r["translation"] == "" else None, "empty translation"),
+])
+def test_rule_verdicts_are_rechecked(tmp_path, side, tamper, match):
+    answer = "eins" if "empty" not in match else ""
+    if side == "harbor":
+        _trial(tmp_path / "job", 1, 1, answer, ["fail", "pass"])
+        path = tmp_path / "job" / "ltbv1-1__1" / "verifier" / "score.json"
+    else:
+        _fork(tmp_path / "orig", [(1, "ok", answer, ["fail", "pass"])])
+        path = tmp_path / "orig" / "ltbv1-1" / "score.json"
+    report = json.loads(path.read_text())
+    tamper(report)
+    path.write_text(json.dumps(report))
+    if side == "harbor":
+        result = tmp_path / "job" / "ltbv1-1__1" / "result.json"
+        data = json.loads(result.read_text())
+        data["verifier_result"]["rewards"]["reward"] = float(report["reward"])
+        result.write_text(json.dumps(data))
+        with pytest.raises(cp.DataError, match=match):
+            cp.harbor_run([tmp_path / "job"], [1])
+    else:
+        record = tmp_path / "orig" / "results.json"
+        data = json.loads(record.read_text())
+        data["records"][0]["pass"] = report.get("pass", data["records"][0]["pass"])
+        record.write_text(json.dumps(data))
+        with pytest.raises(cp.DataError, match=match):
+            cp.original_run(tmp_path / "orig", [1])
 
 
-# --- ltb-direct agent --------------------------------------------------------
-
-class FakeEnv:
-    def __init__(self):
-        self.uploaded = {}
-
-    async def exec(self, cmd, **kw):
-        return None
-
-    async def upload_file(self, src, dst):
-        self.uploaded[dst] = Path(src).read_bytes()
-
-
-def _run_agent(tmp_path, monkeypatch, replies):
-    import asyncio
-
-    pytest.importorskip("harbor")
-    from harbor.models.agent.context import AgentContext
-
-    from last_translation.adapter import instruction_text
-    from last_translation.parity_agent import LTBDirectAgent
-
-    pytest.importorskip("litellm")  # Harbor imports it lazily; load it before openai.OpenAI is replaced
-    fake = FakeClient(replies)
-    monkeypatch.setattr("openai.OpenAI", lambda **kw: fake)
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-agent-secret-0001")
-    agent = LTBDirectAgent(logs_dir=tmp_path / "agent", model_name="openai/gpt-6-luna")
-    env = FakeEnv()
-    err = None
-    try:
-        asyncio.run(agent.run(instruction_text(ITEM), env, AgentContext()))
-    except Exception as exc:  # noqa: BLE001
-        err = exc
-    meta = json.loads((tmp_path / "agent" / "request_meta.json").read_text())
-    return fake, env, meta, err
+def test_check_rules_accepts_upstreams_reading():
+    rules = [{"rule": "a", "reply": "The translation fails.\nfail", "pass": False, "rejected_status": None},
+             {"rule": "b", "reply": "**Pass**", "pass": True, "rejected_status": None},
+             {"rule": "c", "reply": "teapot", "pass": False, "rejected_status": None},   # upstream's degenerate reply
+             {"rule": "d", "reply": "teapot", "pass": False, "rejected_status": 422}]
+    assert cp.check_rules("x", "t", rules, False) == ("a", "b", "c", "d")
+    with pytest.raises(cp.DataError):
+        cp.check_rules("x", "t", [], True)
+    # a judged rule must say whether the request was rejected; a rejected one is a failed "teapot"
+    with pytest.raises(cp.DataError, match="does not record"):
+        cp.check_rules("x", "t", [{"rule": "a", "reply": "teapot", "pass": False}], False)
+    with pytest.raises(cp.DataError, match="rejected must be a failed rule"):
+        cp.check_rules("x", "t", [{"rule": "a", "reply": "fail", "pass": False, "rejected_status": 400}], False)
+    with pytest.raises(cp.DataError, match="rejected must be a failed rule"):
+        cp.check_rules("x", "t", [{"rule": "a", "reply": "pass", "pass": True, "rejected_status": 400}], False)
 
 
-def test_agent_sends_upstream_request_and_uploads_reply(tmp_path, monkeypatch):
-    fake, env, meta, err = _run_agent(tmp_path, monkeypatch, ["Překlad"])
-    assert err is None and meta["outcome"] == "ok" and meta["served_model"] == "gpt-6-luna-served"
-    assert fake.requests == [{"model": "gpt-6-luna", "seed": 0, "messages": [
-        {"role": "user", "content": "Translate the following text from German to Czech. "
-                                    "Output only the translation and nothing else:\nsrc"}]}]
-    assert env.uploaded["/app/output/translation.txt"] == "Překlad".encode()
+# --------------------------------------------------------------- fork runs
+def test_fork_run_counts_only_scored_attempts(tmp_path):
+    _fork(tmp_path / "orig", [(1, "api_failure", None, []), (1, "ok", "eins\n", PASS),
+                              (2, "timeout", "zw", FAIL), (3, "sandbox_error", None, []),
+                              (3, "setup_failure", None, []), (99, "ok", "x", PASS)])
+    run = cp.original_run(tmp_path / "orig", [1, 2, 3])
+    assert run["scored"] == {1: True, 2: False}
+    assert run["not_counted"] == ["1: api_failure (Something)", "3: sandbox_error (Something)",
+                                  "3: setup_failure (Something)"]
+    assert run["extra"] == {99} and cp.pass_rate(run, [1, 2, 3]) is None
 
 
-def test_agent_rejected_request_writes_teapot(tmp_path, monkeypatch):
-    _, env, meta, err = _run_agent(tmp_path, monkeypatch, [_status_error(400)])
-    assert err is None and meta["outcome"] == "ok" and meta["rejected_status"] == 400
-    assert env.uploaded["/app/output/translation.txt"] == b"teapot"
+def test_fork_run_files_must_agree(tmp_path):
+    _fork(tmp_path / "a", [(1, "ok", "eins", PASS)])
+    (tmp_path / "a" / "ltbv1-1" / "translation.txt").write_text("anders")
+    with pytest.raises(cp.DataError, match="not the saved answer file"):
+        cp.original_run(tmp_path / "a", [1])
+    _fork(tmp_path / "b", [(1, "ok", "eins", PASS)])
+    data = json.loads((tmp_path / "b" / "results.json").read_text())
+    data["records"].append(dict(data["records"][0], attempt=2))
+    (tmp_path / "b" / "results.json").write_text(json.dumps(data))
+    with pytest.raises(cp.DataError, match="two counted attempts"):
+        cp.original_run(tmp_path / "b", [1])
+    _fork(tmp_path / "c", [(1, "ok", "eins", PASS)])
+    (tmp_path / "c" / "results.json").unlink()
+    with pytest.raises(cp.DataError, match="has not finished"):
+        cp.original_run(tmp_path / "c", [1])
 
 
-def test_agent_outage_is_an_invalid_trial_without_the_key(tmp_path, monkeypatch):
-    from harbor.models.trial.error_policy import policy_for
-
-    _, env, meta, err = _run_agent(tmp_path, monkeypatch, [_status_error(503, "upstream down sk-agent-secret-0001")])
-    assert err is not None and not policy_for(type(err).__name__).has_valid_reward
-    assert meta["outcome"] == "api_failure" and env.uploaded == {}
-    assert "sk-agent-secret-0001" not in json.dumps(meta) and "sk-agent-secret-0001" not in str(err)
-
-
-def test_collect_reads_records_with_line_separators(tmp_path):
-    ids = _ids_file(tmp_path)
-    d = make_original(tmp_path, "run_1", _all(True), ids)
-    lines = (d / "results.jsonl").read_text().split("\n")
-    rec = json.loads(lines[0])
-    rec["translation"] = "t\u2028more"
-    lines[0] = json.dumps(rec, ensure_ascii=False)
-    (d / "results.jsonl").write_text("\n".join(lines), encoding="utf-8")
-    s = collect.collect(ids, [d, make_original(tmp_path, "run_2", _all(True), ids)],
-                        [[make_job(tmp_path, "h1", _all(True))], [make_job(tmp_path, "h2", _all(True))]])
-    assert s["complete"], s["problems"]
+# -------------------------------------------------------------- statistics
+def test_mean_sem_overlap_and_t_quantiles():
+    mean, sem = cp.mean_sem([30.0, 32.0, 34.0])
+    assert mean == 32.0 and sem == pytest.approx(1.1547, abs=1e-4)
+    assert cp.mean_sem([5.0]) == (5.0, None)
+    assert cp.ranges_overlap([30, 34], [34, 36]) and not cp.ranges_overlap([30, 33], [34, 36])
+    for df, t in [(1, 12.7062), (2, 4.3027), (5, 2.5706), (30, 2.0423), (69, 1.9949), (1000, 1.9623)]:
+        assert cp.t95(df) == pytest.approx(t, abs=1e-3)
 
 
-def test_agent_none_reply_is_an_empty_translation(tmp_path, monkeypatch):
-    _, env, meta, err = _run_agent(tmp_path, monkeypatch, [None])
-    assert err is None and meta["reply_was_none"] is True
-    assert env.uploaded["/app/output/translation.txt"] == b""
+def test_paired_interval():
+    def run(scored):
+        return {"scored": scored}
+    a = [run({1: False, 2: True}), run({1: False, 2: True})]
+    b = [run({1: True, 2: True}), run({1: False, 2: True})]
+    mean, low, high = cp.paired_interval(a, b, [1, 2])
+    assert mean == 25.0 and low == pytest.approx(25 - 12.7062 * 25, abs=0.05)
+    assert high == pytest.approx(25 + 12.7062 * 25, abs=0.05)
 
 
-@pytest.mark.parametrize("status", [401, 404])
-def test_agent_key_or_model_error_is_not_scored(tmp_path, monkeypatch, status):
-    from harbor.models.trial.error_policy import policy_for
+# ---------------------------------------------------------------------- CLI
+def _cli(tmp_path, ids, original, harbor, json_out=None, extra=()):
+    args = [sys.executable, str(SCRIPT), "--ids", str(ids), *extra]
+    args += [x for o in original for x in ("--original", str(o))]
+    args += [x for h in harbor for x in ("--harbor", h)]
+    if json_out:
+        args += ["--json", str(json_out)]
+    return subprocess.run(args, capture_output=True, text=True)
 
-    _, env, meta, err = _run_agent(tmp_path, monkeypatch, [_status_error(status)])
-    assert err is not None and not policy_for(type(err).__name__).has_valid_reward
-    assert meta["outcome"] == "api_failure" and meta["status"] == status and env.uploaded == {}
+
+def _sides(tmp_path, runs):
+    """runs: list of (original passes, harbor passes) per run, over items 1 and 2."""
+    originals, harbors = [], []
+    for k, (orig, harb) in enumerate(runs):
+        rows = [(i, "ok", f"t{i}", PASS if p else FAIL) for i, p in zip((1, 2), orig)]
+        originals.append(_fork(tmp_path / f"o{k}", rows))
+        for i, p in zip((1, 2), harb):
+            _trial(tmp_path / f"h{k}", i, 1, f"t{i}", PASS if p else FAIL, checksum=f"c{i}")
+        harbors.append(str(tmp_path / f"h{k}"))
+    return originals, harbors
 
 
-def test_collect_record_cut_inside_a_character_is_unscored(tmp_path):
-    ids = _ids_file(tmp_path)
-    d = make_original(tmp_path, "run_1", {1: True, 2: True, 3: True}, ids)
-    with (d / "results.jsonl").open("ab") as fh:
-        fh.write('{"id": 4, "translation": "ř'.encode()[:-1])
-    s = collect.collect(ids, [d, make_original(tmp_path, "run_2", _all(True), ids)],
-                        [[make_job(tmp_path, "h1", _all(True))], [make_job(tmp_path, "h2", _all(True))]])
-    assert not s["complete"] and "1 of 4 items not scored" in " ".join(s["problems"])
+@pytest.fixture
+def ids(tmp_path):
+    path = tmp_path / "ids.txt"
+    path.write_text("# test ids\n1\n2\n")
+    return path
+
+
+def test_cli_reports_overlap_and_writes_the_metrics_block(tmp_path, ids):
+    originals, harbors = _sides(tmp_path, [((True, False), (False, False)), ((False, False), (True, True)),
+                                           ((True, True), (True, False))])
+    out = tmp_path / "m.json"
+    done = _cli(tmp_path, ids, originals, harbors, out)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "PARITY MATCH" in done.stdout and "Per-item gap, Harbor minus original" in done.stdout
+    block = json.loads(out.read_text())
+    assert block == [{"benchmark_name": "Last Translation Benchmark (LTBv1-eval)", "metric": "Pass rate (%)",
+                      "original": "50.00 ± 28.87", "harbor": "50.00 ± 28.87",
+                      "original_runs": [50.0, 0.0, 100.0], "harbor_runs": [0.0, 100.0, 50.0]}]
+
+
+def test_cli_without_overlap_writes_nothing(tmp_path, ids):
+    originals, harbors = _sides(tmp_path, [((False, False), (True, True)), ((False, False), (True, False))])
+    out = tmp_path / "m.json"
+    out.write_text("[]")  # an earlier block must not survive a failed comparison
+    done = _cli(tmp_path, ids, originals, harbors, out)
+    assert done.returncode == 1 and "NO MATCH" in done.stdout and "DO NOT OVERLAP" in done.stdout
+    assert not out.exists()
+
+
+def test_cli_one_run_per_side_shows_numbers_but_claims_nothing(tmp_path, ids):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False))])
+    out = tmp_path / "m.json"
+    done = _cli(tmp_path, ids, originals, harbors, out)
+    assert done.returncode == 1 and "50.00 (one run)" in done.stdout and "at least 2" in done.stdout
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("change,text", [
+    ({"model": "gpt-6-luna"}, "do not share one"),
+    ({"version": "0.170.0"}, "do not share one"),
+    ({"reasoning_effort": "low"}, "do not share one"),
+    ({"judge_model": "gpt-6-luna"}, "do not share one"),
+    ({"judge_api_base": "https://other.example/v1"}, "do not share one"),
+    ({"upstream_commit": "0" * 40}, "do not share one"),
+    ({"data_revision": "0" * 40}, "do not share one"),
+    ({"environment": "daytona"}, "do not share one"),
+    ({"network": "open"}, "not limited to the model endpoint"),
+])
+def test_cli_refuses_runs_with_other_settings(tmp_path, ids, change, text):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False)), ((True, True), (True, True))])
+    config = json.loads((originals[1] / "run_config.json").read_text())
+    config.update(change)
+    (originals[1] / "run_config.json").write_text(json.dumps(config))
+    out = tmp_path / "m.json"
+    done = _cli(tmp_path, ids, originals, harbors, out)
+    assert done.returncode == 1 and text in done.stdout, done.stdout
+    assert not out.exists()
+
+
+def test_cli_refuses_harbor_trials_with_another_judge_or_model(tmp_path, ids):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False)), ((True, True), (True, True))])
+    _trial(tmp_path / "other", 1, 1, "t1", PASS, judge_model="gpt-6-luna", checksum="c1")
+    _trial(tmp_path / "other", 2, 1, "t2", PASS, checksum="c2")
+    done = _cli(tmp_path, ids, originals, [harbors[0], str(tmp_path / "other")])
+    assert done.returncode == 1 and "do not share one" in done.stdout
+
+
+def _rewrite(path: Path, change) -> None:
+    data = json.loads(path.read_text())
+    change(data)
+    path.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize("side", ["original", "harbor"])
+def test_cli_refuses_a_score_file_of_another_item_or_another_upstream_commit(tmp_path, ids, side):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False)), ((True, True), (True, True))])
+    score = (originals[1] / "ltbv1-2" / "score.json" if side == "original"
+             else Path(harbors[1]) / "ltbv1-2__1" / "verifier" / "score.json")
+    saved = score.read_text()
+    _rewrite(score, lambda r: r.update(upstream_commit="0" * 40))
+    done = _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json")
+    assert done.returncode == 1 and "do not share one" in done.stdout and not (tmp_path / "m.json").exists()
+    score.write_text(saved)
+    _rewrite(score, lambda r: r.update(id=9999))
+    done = _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json")
+    assert done.returncode != 0 and "score.json is for item 9999" in done.stdout + done.stderr
+    assert not (tmp_path / "m.json").exists()
+
+
+def _reject(rule: dict) -> None:
+    rule.update(reply="teapot", rejected_status=400)
+    rule["pass"] = False
+
+
+def _reject_all(report: dict) -> None:
+    for rule in report["rules"]:
+        _reject(rule)
+    report.update(reward=0, rules_passed=0)
+    if "pass" in report:
+        report["pass"] = False
+
+
+def test_cli_refuses_a_run_with_a_rejected_judge_request(tmp_path, ids):
+    accept = ["--accept-judge-rejections"]
+    originals, harbors = _sides(tmp_path, [((False, False), (False, False)), ((False, True), (False, True))])
+    assert _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json").returncode == 0
+    assert "judge_requests" not in (tmp_path / "m.json").read_text()  # nothing rejected: the block is as before
+    # one rejected request in a Harbor run: listed, and the run is not accepted until someone says so
+    _rewrite(Path(harbors[1]) / "ltbv1-1__1" / "verifier" / "score.json", _reject_all)
+    done = _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json")
+    assert "the judge endpoint rejected 1 of 2 requests" in done.stdout and "items 1" in done.stdout
+    assert done.returncode == 1 and "the run is not accepted" in done.stdout and not (tmp_path / "m.json").exists()
+    done = _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json", extra=accept)
+    assert done.returncode == 0 and "counted as failed rules" in done.stdout and (tmp_path / "m.json").exists()
+    block = json.loads((tmp_path / "m.json").read_text())[0]
+    assert block["judge_requests_rejected"] == {"original": [0, 0], "harbor": [0, 1]}
+    assert block["judge_requests"] == {"original": [2, 2], "harbor": [2, 2]}
+    # the same on the fork side
+    _rewrite(originals[1] / "ltbv1-1" / "score.json", _reject_all)
+    done = _cli(tmp_path, ids, originals, harbors)
+    assert done.returncode == 1 and done.stdout.count("the run is not accepted") == 2
+    # a judge configuration that fails on both sides at once (the ranges still overlap): never accepted
+    for item in (1, 2):
+        _rewrite(originals[0] / f"ltbv1-{item}" / "score.json", _reject_all)
+        _rewrite(Path(harbors[0]) / f"ltbv1-{item}__1" / "verifier" / "score.json", _reject_all)
+    done = _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json", extra=accept)
+    assert done.returncode == 1 and done.stdout.count("every judge request was rejected") == 2, done.stdout
+    assert "ranges overlap" in done.stdout and not (tmp_path / "m.json").exists()
+
+
+@pytest.mark.parametrize("side", ["original", "harbor"])
+def test_cli_refuses_judged_rules_without_a_rejection_record_or_a_served_model(tmp_path, ids, side):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False)), ((True, True), (True, True))])
+    score = (originals[1] / "ltbv1-2" / "score.json" if side == "original"
+             else Path(harbors[1]) / "ltbv1-2__1" / "verifier" / "score.json")
+    saved = score.read_text()
+    _rewrite(score, lambda r: r["rules"][0].pop("rejected_status"))
+    done = _cli(tmp_path, ids, originals, harbors)
+    assert done.returncode != 0 and "does not record whether the judge endpoint rejected" in done.stdout + done.stderr
+    score.write_text(saved)
+    _rewrite(score, lambda r: r["rules"][0].update(served_model=None))
+    done = _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json")
+    assert done.returncode == 1 and "the judge API named no model for items: 2" in done.stdout
+    assert not (tmp_path / "m.json").exists()
+
+
+def test_cli_refuses_runs_that_all_record_another_upstream_commit(tmp_path, ids):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False)), ((True, True), (True, True))])
+    other = "0" * 40
+    for run in originals:
+        _rewrite(run / "run_config.json", lambda c: c.update(upstream_commit=other))
+        for item in (1, 2):
+            _rewrite(run / f"ltbv1-{item}" / "score.json", lambda r: r.update(upstream_commit=other))
+    for job in harbors:
+        for item in (1, 2):
+            _rewrite(Path(job) / f"ltbv1-{item}__1" / "verifier" / "score.json", lambda r: r.update(upstream_commit=other))
+    done = _cli(tmp_path, ids, originals, harbors, tmp_path / "m.json")
+    assert done.returncode == 1 and "another upstream commit than this adapter's" in done.stdout, done.stdout + done.stderr
+    assert "do not share one" not in done.stdout and not (tmp_path / "m.json").exists()
+
+
+def test_cli_refuses_the_same_folder_twice_and_other_rules_or_task_files(tmp_path, ids):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False)), ((True, True), (True, True))])
+    done = _cli(tmp_path, ids, [originals[0], originals[0]], harbors)
+    assert done.returncode == 1 and "more than once" in done.stdout
+    # item 2 judged on another rule text in one run
+    score = originals[1] / "ltbv1-2" / "score.json"
+    report = json.loads(score.read_text())
+    report["rules"][0]["rule"] = "another rule"
+    score.write_text(json.dumps(report))
+    done = _cli(tmp_path, ids, originals, harbors)
+    assert done.returncode == 1 and "judged on different rules" in done.stdout
+    # Harbor ran item 1 on other task files in one run
+    result = Path(harbors[1]) / "ltbv1-1__1" / "result.json"
+    data = json.loads(result.read_text())
+    data["task_checksum"] = "changed"
+    result.write_text(json.dumps(data))
+    done = _cli(tmp_path, ids, originals, harbors)
+    assert "ran on different task files" in done.stdout
+
+
+def test_cli_incomplete_run_lists_the_missing_items(tmp_path, ids):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False)), ((True, True), (True, True))])
+    (Path(harbors[1]) / "ltbv1-2__1" / "verifier" / "score.json").unlink()
+    done = _cli(tmp_path, ids, originals, harbors)
+    assert done.returncode == 1 and "NOT COMPLETE, without a score: 2" in done.stdout
+    assert "attempt not counted: 2: no score from the verifier" in done.stdout
+
+
+def test_id_lists():
+    assert len(read_id_list(ROOT / "parity" / "parity_ids.txt")) == 70
+    assert len(read_id_list(ROOT / "parity" / "sanity_ids.txt")) == 6
+
+
+def test_reads_the_harbor_codex_probe_job():
+    # A real Harbor 0.28.0 Codex job (two sanity items), when it is on this machine.
+    job = ROOT.parents[1] / "jobs" / "ltb-probe-codex-deepseek-high"
+    if not job.is_dir():
+        pytest.skip("the probe job is not on this machine")
+    run = cp.harbor_run([job], [149, 742])
+    assert set(run["scored"]) == {149, 742} and run["problems"] == []
+    identity = dict(next(iter(run["identities"])))
+    assert identity["agent"] == "codex" and identity["version"] == "0.171.0"
+    assert identity["upstream_commit"] == UPSTREAM_COMMIT and identity["data_revision"] == HF_REVISION

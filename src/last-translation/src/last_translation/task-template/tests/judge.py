@@ -32,7 +32,7 @@ from pathlib import Path
 
 UPSTREAM_COMMIT = "dff586840aa9adb0a7a1b23dc6cd642b0037323a"
 MAX_ATTEMPTS = 6
-TIMEOUT_SEC = 600  # same as last_translation.adapter.REQUEST_TIMEOUT_SEC (unit-tested)
+TIMEOUT_SEC = 120  # same as last_translation.adapter.REQUEST_TIMEOUT_SEC (unit-tested)
 
 
 # --- copied from upstream (MIT, Copyright (c) 2026 Vilém Zouhar); kept
@@ -163,12 +163,16 @@ def main(argv: list[str] | None = None) -> int:
     item = json.loads(args.item.read_text(encoding="utf-8"))
     rules = item["verification_rules"]
     # Trailing newlines are dropped (agents that write files usually end them
-    # with one); parity/run_original.py applies the same rule before judging.
+    # with one); the original-side runner in the fork applies the same rule.
     translation = ""
     if args.translation.is_file():
         # bytes, then UTF-8: line endings stay as the agent wrote them
         translation = args.translation.read_bytes().decode("utf-8", errors="replace").rstrip("\n")
-    model = os.environ.get("LTB_JUDGE_MODEL") or "gpt-6-luna"
+    # No default: the judge model and its endpoint are chosen together, by the person running the job.
+    model = os.environ.get("LTB_JUDGE_MODEL", "").strip()
+    if not model:
+        print("LTB_JUDGE_MODEL is not set for the verifier", file=sys.stderr)
+        return 2
     base_url = os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
     report = {
         "id": item["id"],

@@ -1,93 +1,115 @@
-"""Collect parity scores from both sides and check the overlap criterion.
+#!/usr/bin/env python3
+"""Compare Codex runs of the Last Translation Benchmark: the benchmark's fork vs. Harbor.
 
-Original side: one folder per run written by parity/run_original.py
-(``settings.json`` and ``results.jsonl``).
-Harbor side: one Harbor job directory per run; per trial ``result.json``,
-``verifier/score.json`` (written by tests/judge.py), ``agent/request_meta.json``
-and ``agent/translation.txt`` (written by the ltb-direct agent), and the answer
-file Harbor collected, ``artifacts/app/output/translation.txt``. When items
-without a valid score were run again in a second job, give both directories
-joined by a comma (``jobs/run1,jobs/run1-retry``), the run's own job first: a
-later directory only fills items that have no valid score yet.
-
-From the adapter folder:
+From the adapter folder (src/last-translation):
 
     python3 parity/collect_parity.py --ids parity/parity_ids.txt \\
-        --original parity-experiments/original/run_{1,2,3,4,5} \\
-        --harbor jobs/parity-run1 jobs/parity-run2,jobs/parity-run2-retry ... \\
-        [--json parity-experiments/summary.json] [--export-dir parity-experiments/results_collection]
+        --original <fork>/jobs/codex-run1 --original <fork>/jobs/codex-run2 ... \\
+        --harbor ../../jobs/codex-run1,../../jobs/codex-run1-retry --harbor ../../jobs/codex-run2 ... \\
+        [--json metrics.json] [--accept-judge-rejections]
 
-Metric per run (upstream scripts/41-score_leaderboard.py): pass rate (%), the
-share of items whose every verification rule passed, over the id list.
+One ``--original`` is one run of the fork's ``agents/`` runner (a folder with
+``run_config.json``, ``results.json`` and one folder per item). One
+``--harbor`` is one Harbor run: a job folder, plus the job folders of its retry
+jobs, comma-separated, the run's own job first. A later folder only fills items
+that have no counted attempt yet.
 
-What counts as a valid score:
-- original: the item's record in results.jsonl (the runner writes it only after
-  every call of the item returned);
-- Harbor: the agent recorded that the reply arrived (``outcome`` ``ok``), the
-  answer file Harbor collected is byte for byte the reply the agent recorded,
-  the verifier wrote score.json for that text, and Harbor marked the reward
-  valid; a trial that also recorded an error counts only when Harbor's reward
-  is there and equals score.json's (listed as a warning).
-A cut-off last line of results.jsonl (a run stopped while writing) leaves that
-item unscored.
-Both sides' per-rule records are re-checked: each verdict is upstream's
-``parse_verdict`` of the judge reply, an empty translation fails every rule
-without a judge call, and an item passes only when all its rules pass.
+Metric (upstream scripts/41-score_leaderboard.py): pass rate (%), the share of
+the id list's items whose every verification rule passed.
 
-The data are complete when each side has the same number of runs (at least 2);
-every run scored every item of the id list (original runs record the hash of
-their id list); every item was judged on the same rules everywhere; both sides
-used one upstream commit, translation model, judge model, API base URL and
-OpenAI SDK version; the Harbor agent and the Harbor verifier called the same API
-base URL; the Harbor trials used one Harbor version and one agent version, and
-every attempt of an item ran on the same task files; across both sides the API
-reported at most one model name for the translation model and one for the judge
-(a served name differs from the requested one when the endpoint routes it); and
-no run, job or trial is given twice.
-Scores are exact fractions. Parity is claimed only when the data are complete
-and the run ranges overlap: max(A) >= min(B) and max(B) >= min(A)
-(docs/adapters.mdx). Mean +- sample SEM, SEM = sqrt(sum((x - mean)^2) / (n (n - 1))).
+Which attempts count (the same rule on both sides):
 
-Exit code: 0 = complete and matching, 1 = incomplete, 2 = wrong command line,
-3 = complete but the ranges do not overlap.
+- An attempt counts when the agent ran and its answer file was judged. A
+  missing or empty answer file counts: every rule fails without a judge call.
+- The time limit, a plain non-zero exit of the agent's own launch, an
+  exhausted context or output limit and a refusal are results of the agent
+  and count, with whatever is in the answer file.
+- Anything else (sandbox, install, a step before the launch, an API or
+  network failure that Harbor's error patterns name, collecting the answer
+  folder, a judge that could not be reached) leaves the attempt without a
+  score. The item is run again and its first counted attempt is used.
+
+Every counted item is re-checked: each rule verdict must be upstream's
+``parse_verdict`` of the judge's reply, an empty translation must fail every
+rule without a judge call, the item passes only when all its rules pass, the
+judged text is the answer file, and Harbor's reward equals the score file's.
+
+The comparison is complete when both sides have the same number of runs (at
+least 2), every run scored every item of the id list, all runs share one Codex
+version, model, reasoning effort, judge model, judge API base, upstream commit,
+data revision and sandbox type, the agent reached only the model endpoint on
+both sides (fork runs record ``"network": "model-host-only"``; Harbor jobs must
+not add hosts), no run changed the agent's time limit, every item was judged on
+the same rules everywhere, Harbor ran each item on one set of task files, the
+upstream commit is this adapter's, the judge API named one model for every
+answered request, the judge endpoint rejected no request (HTTP 400/422; such a
+request is a failed rule upstream, but it can also be a judge configuration
+failure, so it must be looked at and then accepted with
+``--accept-judge-rejections``, which also writes the rejected and total
+request counts per run into the metrics block; a run with every request
+rejected is never accepted), and no folder is given twice. The metrics block (``--json``) is
+written only then.
+
+Prints the pass rate per run, mean ± sample SEM per side
+(SEM = sqrt(sum((x - mean)^2) / (n (n - 1)))), whether the two sides' run
+ranges overlap (max(A) >= min(B) and max(B) >= min(A), the Harbor parity
+criterion), and, for information, a per-item paired 95% t-interval of Harbor
+minus original. Exit code 0 when complete and the ranges overlap, else 1.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import sys
-from fractions import Fraction
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "src"))
 
-from last_translation.adapter import read_id_list
-from last_translation.upstream import parse_verdict
+from last_translation.adapter import read_id_list  # noqa: E402
+from last_translation.upstream import HF_REVISION, REJECTED_REPLY, UPSTREAM_COMMIT, parse_verdict  # noqa: E402
 
-PROVENANCE = ("upstream_commit", "model", "judge_model", "api_base", "openai_version")
+# Harbor failures that are a result of the agent; the answer file is judged as it is.
+COUNTED_FAILURES = frozenset({
+    "AgentTimeoutError",
+    "NonZeroAgentExitCodeError",
+    "ContextWindowExceededError",
+    "OutputTokenExceededError",
+    "AgentSafetyRefusalError",
+})
+# A non-zero exit counts only when it is the agent's own launch that failed.
+LAUNCH_MARK = "codex exec "
+ANSWER_DIR = "/app/output"
 GRADED_ANSWER = Path("artifacts") / "app" / "output" / "translation.txt"
-AGENT_REPLY = Path("agent") / "translation.txt"
+CASE_PREFIX = "ltbv1-"
+# What every run must share, on both sides.
+IDENTITY = ("agent", "version", "model", "reasoning_effort", "judge_model", "judge_api_base",
+            "upstream_commit", "data_revision", "environment")
+METRIC = "Pass rate (%)"
+BENCHMARK = "Last Translation Benchmark (LTBv1-eval)"
 
 
 class DataError(Exception):
     """A file that exists but does not hold what the collector expects."""
 
 
-def _json(path: Path) -> dict:
+def _json(path: Path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise DataError(f"{path}: not readable JSON ({exc})") from exc
-    if not isinstance(data, dict):
-        raise DataError(f"{path}: expected a JSON object")
-    return data
 
 
-def check_rules(where: str, translation: str, rules: list, passed: bool) -> tuple[str, ...]:
+def read_answer(path: Path) -> tuple[bool, str]:
+    """``(found, text)`` of an answer file, read as the Harbor verifier reads it."""
+    if not path.is_file():
+        return False, ""
+    return True, path.read_bytes().decode("utf-8", errors="replace").rstrip("\n")
+
+
+def check_rules(where: str, translation: str, rules, passed: bool) -> tuple[str, ...]:
     """Re-check one item's per-rule record; return its rule texts."""
     if not isinstance(rules, list) or not rules:
         raise DataError(f"{where}: no per-rule results")
@@ -99,322 +121,466 @@ def check_rules(where: str, translation: str, rules: list, passed: bool) -> tupl
                 raise DataError(f"{where}: an empty translation must fail every rule without a judge call")
         elif r["pass"] != parse_verdict(r.get("reply")):
             raise DataError(f"{where}: verdict {r['pass']} is not upstream's reading of reply {r.get('reply')!r}")
+        if translation != "":
+            if "rejected_status" not in r:
+                raise DataError(f"{where}: a judged rule does not record whether the judge endpoint rejected the request")
+            if r["rejected_status"] is not None and (r["pass"] or r.get("reply") != REJECTED_REPLY):
+                raise DataError(f"{where}: a judge request the endpoint rejected must be a failed rule "
+                                f"with the reply {REJECTED_REPLY!r}")
     if passed != all(r["pass"] for r in rules):
         raise DataError(f"{where}: the item verdict disagrees with its rule verdicts")
     return tuple(r["rule"] for r in rules)
 
 
-def _empty_run(name: str) -> dict:
-    return {"name": name, "scored": {}, "unscored": {}, "rules": {}, "provenance": set(), "served": set(),
-            "judge_served": set(), "notes": [], "warnings": [], "ids": [], "checksums": {}, "agents": set(),
-            "harbor_versions": set(), "extra": [], "attempts": []}
+def _count_judge_requests(run: dict, item: int, judged: list) -> None:
+    """One counted item's judge requests (the rules of a non-empty answer, after check_rules):
+    which the endpoint rejected (HTTP 400/422), and whether the API named the model of the others."""
+    run["judge_requests"] += len(judged)
+    rejected = [r["rejected_status"] for r in judged if r["rejected_status"] is not None]
+    if rejected:
+        run["judge_rejected"][item] = rejected
+    if any(r["rejected_status"] is None and not r.get("served_model") for r in judged):
+        run["no_served_model"].append(item)
 
 
-def original_run(run_dir: Path, ids: list[int], ids_sha: str) -> dict:
-    run = _empty_run(run_dir.name)
-    run["ids"].append(f"original:{run_dir.resolve()}")
-    settings = _json(run_dir / "settings.json")
-    if settings.get("ids_sha256") != ids_sha:
-        run["notes"].append("was run with a different id list than --ids")
-    prov = tuple(settings.get(k) for k in PROVENANCE)
-    if all(prov):
-        run["provenance"].add(prov)
-    else:
-        run["notes"].append(f"settings.json lacks one of {PROVENANCE}")
-    res = run_dir / "results.jsonl"
-    # bytes split on b"\n" only: records keep U+2028/U+2029/U+0085 raw, and a record cut
-    # off inside a character must not stop the collection
-    lines = [x for x in res.read_bytes().split(b"\n") if x] if res.is_file() else []
+def _judge_identity(report: dict) -> dict:
+    return {k: report.get(k) for k in ("judge_model", "judge_api_base", "upstream_commit")}
+
+
+def _item_of_case(case_id: str) -> int:
+    if not case_id.startswith(CASE_PREFIX) or not case_id[len(CASE_PREFIX):].isdigit():
+        raise DataError(f"case id {case_id!r} is not ltbv1-<id>")
+    return int(case_id[len(CASE_PREFIX):])
+
+
+def _new_run(name: str, folders: list[Path]) -> dict:
+    return {"name": name, "folders": [str(f.resolve()) for f in folders], "scored": {}, "rules": {},
+            "no_answer": [], "not_counted": [], "extra": set(), "identities": set(), "judge_served": set(),
+            "judge_requests": 0, "judge_rejected": {}, "no_served_model": [], "checksums": {}, "problems": []}
+
+
+def _add_identity(run: dict, identity: dict) -> None:
+    identity = dict(identity)
+    if isinstance(identity.get("model"), str):
+        identity["model"] = identity["model"].split("/")[-1]  # "openai/<model>" names the same model
+    run["identities"].add(tuple((k, identity.get(k)) for k in IDENTITY))
+
+
+# --------------------------------------------------------------- original side
+def original_run(run_dir: Path, ids: list[int]) -> dict:
+    """One run of the fork's runner: item -> pass/fail of its counted attempt."""
+    run = _new_run(run_dir.name, [run_dir])
+    config = _json(run_dir / "run_config.json")
+    results_path = run_dir / "results.json"
+    if not results_path.is_file():
+        raise DataError(f"{run_dir}: no results.json (the run has not finished)")
+    results = _json(results_path)
+    run["network"] = config.get("network")
+    base = {k: config.get(k) for k in IDENTITY}
     wanted = set(ids)
-    for n, line in enumerate(lines, 1):
-        try:
-            rec = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            if n == len(lines):
-                run["warnings"].append("last line of results.jsonl is cut off; that item counts as not scored")
-                break
-            raise DataError(f"{res}:{n}: not valid JSON ({exc})") from exc
-        if not isinstance(rec, dict):
-            raise DataError(f"{res}:{n}: not a JSON object")
-        item = rec.get("id")
+    for record in results.get("records") or []:
+        item = _item_of_case(record["case_id"])
         if item not in wanted:
-            run["extra"].append(item)
+            run["extra"].add(item)
+            continue
+        if not record.get("scored"):
+            run["not_counted"].append(f"{item}: {record.get('outcome')} ({record.get('failure') or 'no name'})")
             continue
         if item in run["scored"]:
-            raise DataError(f"{res}: item {item} appears more than once")
-        translation = rec.get("translation")
-        if not isinstance(translation, str) or not isinstance(rec.get("pass"), bool):
-            raise DataError(f"{res}:{n}: no translation text or no item verdict")
-        run["rules"][item] = check_rules(f"{res}:{n}", translation, rec.get("rules"), rec["pass"])
-        run["scored"][item] = rec["pass"]
-        run["attempts"].append({"item": item, "counted": True})
-        if rec.get("served_model"):
-            run["served"].add(rec["served_model"])
-        run["judge_served"].update(m for m in rec.get("judge_served_models") or [] if m and m != "None")
-    for item in ids:
-        if item not in run["scored"]:
-            run["unscored"][item] = "no record in results.jsonl"
+            raise DataError(f"{run_dir}: two counted attempts for item {item}")
+        case_dir = run_dir / record["case_id"]
+        saved = _json(case_dir / "record.json")
+        if not saved.get("scored") or saved.get("attempt") != record.get("attempt"):
+            raise DataError(f"{case_dir}: record.json is not the counted attempt listed in results.json")
+        report = _json(case_dir / "score.json")
+        passed = record.get("pass")
+        if not isinstance(passed, bool) or report.get("pass") is not passed or report.get("reward") != int(passed):
+            raise DataError(f"{case_dir}: the record's verdict, score.json's pass and its reward disagree")
+        found, text = read_answer(case_dir / "translation.txt")
+        if found != bool(record.get("answer_found")) or report.get("translation") != text:
+            raise DataError(f"{case_dir}: the judged text is not the saved answer file")
+        if report.get("id") != item:
+            raise DataError(f"{case_dir}: score.json is for item {report.get('id')}")
+        run["rules"][item] = check_rules(str(case_dir / "score.json"), text, report.get("rules"), passed)
+        run["scored"][item] = passed
+        if not found or text == "":
+            run["no_answer"].append(item)
+        _add_identity(run, {**base, **_judge_identity(report)})
+        run["judge_served"].update(r["served_model"] for r in report["rules"] if r.get("served_model"))
+        _count_judge_requests(run, item, report["rules"] if text != "" else [])
+    _add_identity(run, base)  # what run_config.json records must match every score.json
     return run
 
 
-def harbor_trial(trial: Path, result: dict) -> tuple[dict | None, str, dict, dict]:
-    """(score, reason it is not counted, agent request record, verifier report) of one trial."""
-    exc = (result.get("exception_info") or {}).get("exception_type")
-    meta_file = trial / "agent" / "request_meta.json"
-    meta = _json(meta_file) if meta_file.is_file() else {}
-    score_file = trial / "verifier" / "score.json"
-    report = _json(score_file) if score_file.is_file() else {}
-    if meta.get("outcome") != "ok":
-        return None, exc or f"agent outcome {meta.get('outcome')!r}", meta, report
-    if not report:
-        return None, exc or "no verifier score", meta, report
-    graded, reply = trial / GRADED_ANSWER, trial / AGENT_REPLY
-    if not graded.is_file() or not reply.is_file() or graded.read_bytes() != reply.read_bytes():
-        return None, "the collected answer file is not the reply the agent recorded", meta, report
-    if report.get("translation") != graded.read_bytes().decode("utf-8", errors="replace").rstrip("\n"):
-        return None, "the verifier scored a different text than the collected answer file", meta, report
-    if not exc and result.get("reward_valid") is not True:
-        return None, "reward marked invalid", meta, report
-    if report.get("reward") not in (0, 1):
-        raise DataError(f"{score_file}: reward is not 0 or 1")
+# ----------------------------------------------------------------- Harbor side
+def harbor_trial(trial_dir: Path) -> dict:
+    """One Harbor trial: its item, and its score or why it does not count."""
+    result = _json(trial_dir / "result.json")
+    name = result.get("task_name") or ""
+    if "__" not in name or not name.rsplit("__", 1)[1].isdigit():
+        raise DataError(f"{trial_dir}/result.json: task_name {name!r} is not an LTB task")
+    info = result.get("agent_info") or {}
+    trial = {
+        "item": int(name.rsplit("__", 1)[1]),
+        "started": result.get("started_at") or "",
+        "checksum": result.get("task_checksum"),
+        "agent": {"agent": info.get("name"), "version": info.get("version"),
+                  "model": (info.get("model_info") or {}).get("name")},
+        "score": None,
+        "why": "",
+    }
+
+    def not_counted(why: str) -> dict:
+        trial["why"] = why
+        return trial
+
+    exception = result.get("exception_info")
+    if exception is not None:
+        kind = exception.get("exception_type")
+        if kind not in COUNTED_FAILURES:
+            return not_counted(str(kind))
+        if kind == "NonZeroAgentExitCodeError" and LAUNCH_MARK not in (exception.get("exception_message") or ""):
+            return not_counted("a step before the agent's launch failed")
+    if result.get("agent_execution") is None:
+        return not_counted("the agent did not run")
+    try:
+        manifest = _json(trial_dir / "artifacts" / "manifest.json")
+        collected = any(e.get("source") == ANSWER_DIR and e.get("status") == "ok" for e in manifest)
+    except (DataError, AttributeError):
+        collected = False
+    if not collected:
+        return not_counted("the answer folder was not collected from the sandbox")
+    score_path = trial_dir / "verifier" / "score.json"
+    if not score_path.is_file():
+        return not_counted("no score from the verifier")
+    if result.get("reward_valid") is False:
+        return not_counted("reward marked invalid")
     reward = ((result.get("verifier_result") or {}).get("rewards") or {}).get("reward")
-    if exc and reward is None:
-        return None, f"{exc} and no reward recorded by Harbor", meta, report
-    if reward is not None and float(reward) != float(report["reward"]):
-        raise DataError(f"{trial}: Harbor's reward {reward} differs from score.json's {report['reward']}")
+    report = _json(score_path)
+    if reward is None or report.get("reward") not in (0, 1) or float(reward) != float(report["reward"]):
+        return not_counted("Harbor's reward and the score file disagree")
+    found, text = read_answer(trial_dir / GRADED_ANSWER)
+    if report.get("translation") != text:
+        return not_counted("the verifier judged a different text than the collected answer file")
+    if report.get("id") != trial["item"]:
+        raise DataError(f"{score_path}: score.json is for item {report.get('id')}")
     passed = report["reward"] == 1
-    rules = check_rules(str(score_file), report["translation"], report.get("rules"), passed)
-    return {"pass": passed, "rules": rules}, "", meta, report
+    trial["score"] = {
+        "pass": passed,
+        "rules": check_rules(str(score_path), text, report.get("rules"), passed),
+        "no_answer": not found or text == "",
+        "judge": _judge_identity(report),
+        "judge_served": {r["served_model"] for r in report["rules"] if r.get("served_model")},
+        "judge_rules": report["rules"] if text != "" else [],
+    }
+    return trial
 
 
-def harbor_job(job_dir: Path, wanted: set[int]) -> dict:
-    job = _empty_run(job_dir.name)
-    job_record = _json(job_dir / "result.json") if (job_dir / "result.json").is_file() else {}
-    job["job_id"], job["started_at"] = job_record.get("id"), job_record.get("started_at")
-    job["ids"].append(f"job:{job['job_id'] or job_dir.resolve()}")
-    job["failed"] = {}
-    seen: set[int] = set()
-    for trial in sorted(p for p in job_dir.iterdir() if p.is_dir()):
-        if not (trial / "result.json").is_file():
-            continue
-        result = _json(trial / "result.json")
-        name = result.get("task_name") or ""
-        if "__" not in name:
-            raise DataError(f"{trial}/result.json: task_name {name!r} is not an LTB task")
-        item = int(name.rsplit("__", 1)[1])
-        job["ids"].append(f"trial:{result.get('id') or trial.resolve()}")
-        if item not in wanted:
-            job["extra"].append(item)
-            continue
-        if item in seen:
-            raise DataError(f"{job_dir}: more than one trial for item {item}; use one trial per task per job")
-        seen.add(item)
-        job["checksums"].setdefault(item, set()).add(result.get("task_checksum"))
-        score, why, meta, report = harbor_trial(trial, result)
-        exc = (result.get("exception_info") or {}).get("exception_type")
-        job["attempts"].append({"job": job_dir.name, "item": item, "counted": score is not None,
-                                "reason": why or None, "exception": exc})
-        if meta:
-            job["agents"].add(meta.get("agent"))
-            job["harbor_versions"].add(meta.get("harbor_version"))
-            prov = (meta.get("upstream_commit"), meta.get("model"), report.get("judge_model"),
-                    meta.get("api_base"), meta.get("openai_version"))
-            if report and all(prov):
-                job["provenance"].add(prov)
-            if report.get("judge_api_base") and meta.get("api_base") and report["judge_api_base"] != meta["api_base"]:
-                job["notes"].append(f"item {item}: the agent called {meta['api_base']}, "
-                                    f"the verifier {report['judge_api_base']}")
-        if score is None:
-            job["failed"][item] = why
-            continue
-        if exc:
-            job["warnings"].append(f"item {item}: counted; the reply was delivered and scored, "
-                                   f"and the trial also recorded {exc}")
-        job["scored"][item] = score["pass"]
-        job["rules"][item] = score["rules"]
-        if meta.get("served_model"):
-            job["served"].add(meta["served_model"])
-        job["judge_served"].update(r["served_model"] for r in report["rules"] if r.get("served_model"))
-    return job
+def _job_settings(job_dir: Path) -> dict:
+    config = _json(job_dir / "config.json")
+    agents = config.get("agents") or [{}]
+    if len(agents) != 1:
+        raise DataError(f"{job_dir}: a parity job runs one agent, this one {len(agents)}")
+    agent = agents[0]
+    environment = config.get("environment") or {}
+    extra_hosts = sorted({*(environment.get("extra_allowed_hosts") or []), *(agent.get("extra_allowed_hosts") or [])})
+    if extra_hosts:
+        raise SystemExit(f"{job_dir}: the agent could also reach {', '.join(extra_hosts)}")
+    kwargs = dict(agent.get("kwargs") or {})
+    # The install time limit is left out: an install that runs out of time leaves
+    # the attempt without a score on both sides, so it cannot move a score.
+    changed = {k: config.get(k) for k in ("timeout_multiplier", "agent_timeout_multiplier")
+               if config.get(k) not in (None, 1, 1.0)}
+    changed.update({k: agent.get(k) for k in ("override_timeout_sec", "max_timeout_sec") if agent.get(k) is not None})
+    return {
+        "reasoning_effort": kwargs.get("reasoning_effort"),
+        "web_search": kwargs.get("web_search"),
+        "version": kwargs.get("version"),
+        "environment": environment.get("type"),
+        "changed_time_limits": changed,
+    }
 
 
 def harbor_run(job_dirs: list[Path], ids: list[int]) -> dict:
-    run = _empty_run(",".join(d.name for d in job_dirs))
-    failed: dict[int, str] = {}
-    previous = None
-    for job_dir in job_dirs:
-        job = harbor_job(job_dir, set(ids))
-        if previous and job["started_at"] and previous[1] and job["started_at"] < previous[1]:
-            run["notes"].append(f"{job_dir.name} was started before {previous[0]}; give job folders in the order made")
-        previous = (job_dir.name, job["started_at"])
-        for key in ("provenance", "served", "judge_served", "agents", "harbor_versions"):
-            run[key] |= job[key]
-        for key in ("notes", "warnings", "ids", "extra", "attempts"):
-            run[key] += job[key]
-        for item, sums in job["checksums"].items():
-            run["checksums"].setdefault(item, set()).update(sums)
-        for item, passed in job["scored"].items():
-            if item in run["scored"]:
-                run["attempts"].append({"job": job_dir.name, "item": item, "counted": False,
-                                        "reason": "a valid score from an earlier job counts"})
-                continue
-            run["scored"][item] = passed
-            run["rules"][item] = job["rules"][item]
-        for item, why in job["failed"].items():
-            failed.setdefault(item, why)
-    for item in ids:
-        if item not in run["scored"]:
-            run["unscored"][item] = failed.get(item, "no trial")
+    """One Harbor run (a job and its retry jobs): each item's first counted trial."""
+    run = _new_run(",".join(d.name for d in job_dirs), job_dirs)
+    run["network"] = "model-host-only"  # the task's no-network policy plus the model host; extra hosts refused
+    settings = [_job_settings(d) for d in job_dirs]
+    if any(s != settings[0] for s in settings):
+        raise DataError(f"{job_dirs[0]}: the job and its retries were run with different settings")
+    setting = settings[0]
+    if setting["changed_time_limits"]:
+        run["problems"].append(f"run with changed time limits {setting['changed_time_limits']}")
+    if setting["web_search"] not in (None, "disabled"):
+        run["problems"].append(f"Codex web search was {setting['web_search']!r}")
+    wanted = set(ids)
+    trials = []
+    for job_dir in job_dirs:  # the run's own job first, then its retries; by start time within a job
+        job_trials = [harbor_trial(p.parent) for p in sorted(job_dir.glob("*/result.json"))]
+        trials += sorted(job_trials, key=lambda t: t["started"])
+    agents = set()
+    for t in trials:
+        item = t["item"]
+        if item not in wanted:
+            run["extra"].add(item)
+            continue
+        agents.add(tuple(t["agent"].items()))
+        run["checksums"].setdefault(item, set()).add(t["checksum"])
+        score = t["score"]
+        if score is None:
+            run["not_counted"].append(f"{item}: {t['why']}")
+            continue
+        if item in run["scored"]:
+            continue  # an earlier counted attempt is used
+        run["scored"][item] = score["pass"]
+        run["rules"][item] = score["rules"]
+        if score["no_answer"]:
+            run["no_answer"].append(item)
+        run["judge_served"] |= score["judge_served"]
+        _count_judge_requests(run, item, score["judge_rules"])
+        _add_identity(run, {**t["agent"], **score["judge"], "reasoning_effort": setting["reasoning_effort"],
+                            "data_revision": HF_REVISION, "environment": setting["environment"]})
+    if len(agents) > 1:
+        run["problems"].append(f"trials of more than one agent or model: {sorted(agents)}")
+    if setting["version"] is not None and any(dict(a).get("version") != setting["version"] for a in agents):
+        run["problems"].append("the Codex version the trials report is not the job's")
+    if not run["identities"]:
+        agent = dict(next(iter(agents))) if agents else {}
+        _add_identity(run, {**agent, "reasoning_effort": setting["reasoning_effort"],
+                            "data_revision": HF_REVISION, "environment": setting["environment"]})
     return run
 
 
-def pass_rate(run: dict, ids: list[int]) -> Fraction | None:
+# ----------------------------------------------------------------- statistics
+def pass_rate(run: dict, ids: list[int]) -> float | None:
+    """Pass rate (%) of one run over ``ids``; None unless every item has a score."""
     if any(i not in run["scored"] for i in ids):
         return None
-    return Fraction(100 * sum(run["scored"][i] for i in ids), len(ids))
+    return 100.0 * sum(run["scored"][i] for i in ids) / len(ids)
 
 
-def mean_sem(xs: list[Fraction]) -> tuple[float, float | None]:
-    n = len(xs)
-    mean = sum(xs) / n
+def mean_sem(values: list[float]) -> tuple[float, float | None]:
+    """Mean and sample SEM = sqrt(sum((x - mean)^2) / (n (n - 1)))."""
+    n = len(values)
+    mean = sum(values) / n
     if n < 2:
-        return float(mean), None
-    return float(mean), math.sqrt(float(sum((x - mean) ** 2 for x in xs)) / (n * (n - 1)))
+        return mean, None
+    return mean, math.sqrt(sum((x - mean) ** 2 for x in values) / (n * (n - 1)))
 
 
-def _mean_sem_record(xs: list[Fraction]) -> dict | None:
-    if not xs:
-        return None
-    mean, sem = mean_sem(xs)
-    return {"mean": round(mean, 4), "sem": None if sem is None else round(sem, 4)}
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction of the regularized incomplete beta function (Lentz)."""
+    tiny = 1e-300
+    c, d = 1.0, 1.0 - (a + b) * x / (a + 1.0)
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 300):
+        m2 = 2 * m
+        for num in (m * (b - m) * x / ((a + m2 - 1) * (a + m2)),
+                    -(a + m) * (a + b + m) * x / ((a + m2) * (a + m2 + 1))):
+            d = 1.0 + num * d
+            d = 1.0 / (d if abs(d) > tiny else tiny)
+            c = 1.0 + num / c
+            c = c if abs(c) > tiny else tiny
+            h *= d * c
+        if abs(d * c - 1.0) < 1e-15:
+            break
+    return h
 
 
-def overlap(a: list[Fraction], b: list[Fraction]) -> bool:
+def _t_cdf(t: float, df: int) -> float:
+    x = df / (df + t * t)
+    a, b = df / 2.0, 0.5
+    front = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x))
+    tail = front * _betacf(a, b, x) / a if x < (a + 1) / (a + b + 2) else 1.0 - front * _betacf(b, a, 1 - x) / b
+    return 1.0 - tail / 2.0 if t >= 0 else tail / 2.0
+
+
+def t95(df: int) -> float:
+    """Two-sided 95% quantile of Student's t with ``df`` degrees of freedom."""
+    low, high = 0.0, 1000.0
+    for _ in range(200):
+        mid = (low + high) / 2
+        if _t_cdf(mid, df) < 0.975:
+            low = mid
+        else:
+            high = mid
+    return (low + high) / 2
+
+
+def paired_interval(runs_a: list[dict], runs_b: list[dict], ids: list[int]) -> tuple[float, float, float]:
+    """95% t-interval for the mean per-item gap, side b minus side a, in pass-rate points.
+
+    Each item's pass rate is first averaged over that side's runs; the gap is
+    taken per item. For information only; the parity check is the overlap.
+    """
+    gaps = [100.0 * (sum(r["scored"][i] for r in runs_b) / len(runs_b)
+                     - sum(r["scored"][i] for r in runs_a) / len(runs_a)) for i in ids]
+    mean, sem = mean_sem(gaps)
+    t = t95(len(gaps) - 1)
+    return mean, mean - t * sem, mean + t * sem
+
+
+def ranges_overlap(a: list[float], b: list[float]) -> bool:
     return max(a) >= min(b) and max(b) >= min(a)
 
 
-def collect(ids_file: Path, original: list[Path], harbor: list[list[Path]]) -> dict:
-    ids = read_id_list(ids_file)
-    ids_sha = hashlib.sha256(ids_file.read_bytes()).hexdigest()
-    orig = [original_run(d, ids, ids_sha) for d in original]
-    harb = [harbor_run(dirs, ids) for dirs in harbor]
-    problems: list[str] = []
-    warnings: list[str] = []
-    if len(orig) != len(harb) or len(orig) < 2:
-        problems.append(f"need the same number of runs on each side, at least 2 (original {len(orig)}, harbor {len(harb)})")
-    for side, runs in (("original", orig), ("harbor", harb)):
-        for run in runs:
-            if run["unscored"]:
-                detail = ", ".join(f"{i} ({why})" for i, why in list(run["unscored"].items())[:10])
-                problems.append(f"{side} {run['name']}: {len(run['unscored'])} of {len(ids)} items not scored: {detail}")
-            if run["extra"]:
-                problems.append(f"{side} {run['name']}: items outside the id list: {sorted(run['extra'])[:10]}")
-            problems += [f"{side} {run['name']}: {note}" for note in run["notes"]]
-            warnings += [f"{side} {run['name']}: {w}" for w in run["warnings"]]
-    all_ids = [x for r in orig + harb for x in r["ids"]]
-    if len(set(all_ids)) != len(all_ids):
-        problems.append("the same run, job or trial was given more than once")
-    for item in ids:
-        texts = {r["rules"][item] for r in orig + harb if item in r["rules"]}
-        if len(texts) > 1:
-            problems.append(f"item {item}: judged on different rules in different runs")
-        sums = set().union(*(r["checksums"].get(item, set()) for r in harb)) if harb else set()
-        if len(sums) > 1 or None in sums:
-            problems.append(f"item {item}: Harbor trials ran on different task files (or recorded no checksum)")
-    for label, key in (("agent version", "agents"), ("Harbor version", "harbor_versions")):
-        values = set().union(*(r[key] for r in harb)) if harb else set()
-        if len(values) > 1 or None in values:
-            problems.append(f"Harbor trials used more than one {label} (or recorded none): {sorted(map(str, values))}")
-    prov = {side: set().union(*(r["provenance"] for r in runs)) if runs else set()
-            for side, runs in (("original", orig), ("harbor", harb))}
-    if not prov["original"] or not prov["harbor"]:
-        problems.append(f"a side has no complete record of {PROVENANCE}")
-    elif prov["original"] != prov["harbor"] or len(prov["original"]) != 1:
-        problems.append(f"the sides did not use one and the same {PROVENANCE}: "
-                        f"original {sorted(map(str, prov['original']))}, harbor {sorted(map(str, prov['harbor']))}")
-    served, judge_served = {}, {}
-    for side, runs in (("original", orig), ("harbor", harb)):
-        served[side] = sorted(set().union(*(r["served"] for r in runs))) if runs else []
-        judge_served[side] = sorted(set().union(*(r["judge_served"] for r in runs))) if runs else []
-    for label, names in (("translation", served), ("judge", judge_served)):
-        both = sorted(set(names["original"]) | set(names["harbor"]))
-        if len(both) > 1:
-            problems.append(f"the API reported more than one {label} model name: "
-                            f"original {names['original']}, harbor {names['harbor']}")
+def fmt(pair: tuple[float, float | None]) -> str:
+    mean, sem = pair
+    return f"{mean:.2f} ± {sem:.2f}" if sem is not None else f"{mean:.2f} (one run)"
 
-    rates = {side: [pass_rate(r, ids) for r in runs] for side, runs in (("original", orig), ("harbor", harb))}
-    comparable = (bool(rates["original"]) and bool(rates["harbor"])
-                  and all(x is not None for x in rates["original"] + rates["harbor"]))
-    match_ranges = overlap(rates["original"], rates["harbor"]) if comparable else None
-    complete = not problems
-    summary = {
-        "complete": complete,
-        "parity_match": bool(complete and match_ranges),
-        "ranges_overlap": match_ranges,
-        "problems": problems,
-        "warnings": warnings,
-        "n_items": len(ids),
-        "ids_sha256": ids_sha,
-        "provenance": {side: [dict(zip(PROVENANCE, p)) for p in sorted(v, key=str)] for side, v in prov.items()},
-        "served_models": served,
-        "judge_served_models": judge_served,
-    }
-    for side, runs in (("original", orig), ("harbor", harb)):
-        xs = [x for x in rates[side] if x is not None]
-        summary[side] = {
-            "pass_rate_pct_runs": [round(float(x), 4) if x is not None else None for x in rates[side]],
-            "pass_rate_pct": _mean_sem_record(xs),
-            "runs": [{"run": r["name"], "n_scored": len(r["scored"]), "unscored": {str(k): v for k, v in r["unscored"].items()},
-                      "per_item": {str(i): r["scored"].get(i) for i in ids}, "attempts": r["attempts"]} for r in runs],
-        }
-    return summary
+
+# --------------------------------------------------------------------- report
+def compare(ids: list[int], sides: dict[str, list[dict]],
+            accept_rejections: bool = False) -> tuple[bool, list[str], dict[str, list[float]]]:
+    """``(complete and overlapping, report lines, pass rates per side)``."""
+    lines: list[str] = []
+    complete = True
+    rates: dict[str, list[float]] = {"original": [], "harbor": []}
+    for side, runs in sides.items():
+        for run in runs:
+            rate = pass_rate(run, ids)
+            missing = [i for i in ids if i not in run["scored"]]
+            line = f"{side:8s} {run['name']}: {len(ids) - len(missing)}/{len(ids)} items"
+            if rate is None:
+                complete = False
+                line += f"  NOT COMPLETE, without a score: {', '.join(map(str, missing))}"
+            else:
+                rates[side].append(rate)
+                line += f"  pass rate {rate:.2f}"
+            lines.append(line)
+            if run.get("network") != "model-host-only":
+                complete = False
+                lines.append(f"         not limited to the model endpoint (network: {run.get('network')})")
+            for problem in run["problems"]:
+                complete = False
+                lines.append(f"         {problem}")
+            if run["extra"]:
+                lines.append(f"         not in the id list, left out: {', '.join(map(str, sorted(run['extra'])))}")
+            if run["no_answer"]:
+                lines.append(f"         no or empty answer, every rule failed: {', '.join(map(str, sorted(run['no_answer'])))}")
+            for item in run["not_counted"]:
+                lines.append(f"         attempt not counted: {item}")
+            rejected = sum(len(v) for v in run["judge_rejected"].values())
+            if rejected:
+                lines.append(f"         the judge endpoint rejected {rejected} of {run['judge_requests']} requests "
+                             f"(HTTP 400/422): items {', '.join(map(str, sorted(run['judge_rejected'])))}")
+                if rejected == run["judge_requests"]:
+                    complete = False
+                    lines.append("         every judge request was rejected: a judge configuration failure, no result")
+                elif accept_rejections:
+                    lines.append("         counted as failed rules, as upstream scores them (--accept-judge-rejections)")
+                else:
+                    complete = False
+                    lines.append("         a rejected request can be a judge configuration failure: the run is not "
+                                 "accepted. After checking these items, --accept-judge-rejections counts them "
+                                 "as upstream does")
+            if run["no_served_model"]:
+                complete = False
+                lines.append(f"         the judge API named no model for items: "
+                             f"{', '.join(map(str, sorted(run['no_served_model'])))}")
+    all_runs = [r for runs in sides.values() for r in runs]
+    folders = [f for r in all_runs for f in r["folders"]]
+    if len(set(folders)) != len(folders):
+        complete = False
+        lines.append("The same run or job folder was given more than once")
+    identities = set().union(*(r["identities"] for r in all_runs)) if all_runs else set()
+    if len(identities) > 1:
+        complete = False
+        lines.append("The runs do not share one " + ", ".join(IDENTITY) + ":")
+        lines += [f"  {dict(i)}" for i in sorted(identities, key=str)]
+    if any(None in dict(i).values() for i in identities):
+        complete = False
+        lines.append("A run does not record all of " + ", ".join(IDENTITY))
+    if any(dict(i).get("upstream_commit") != UPSTREAM_COMMIT for i in identities):
+        complete = False
+        lines.append(f"A run was scored at another upstream commit than this adapter's ({UPSTREAM_COMMIT})")
+    served = set().union(*(r["judge_served"] for r in all_runs)) if all_runs else set()
+    if len(served) > 1:
+        complete = False
+        lines.append(f"The judge API reported more than one model name: {sorted(served)}")
+    for item in ids:
+        if len({r["rules"][item] for r in all_runs if item in r["rules"]}) > 1:
+            complete = False
+            lines.append(f"Item {item} was judged on different rules in different runs")
+        sums = set().union(*(r["checksums"].get(item, set()) for r in sides["harbor"])) if sides["harbor"] else set()
+        if len(sums) > 1 or None in sums:
+            complete = False
+            lines.append(f"Item {item}: Harbor trials ran on different task files (or recorded no checksum)")
+    n_orig, n_harbor = len(sides["original"]), len(sides["harbor"])
+    if n_orig != n_harbor or n_orig < 2:
+        complete = False
+        lines.append(f"Parity needs the same number of runs on each side, at least 2 "
+                     f"(original {n_orig}, harbor {n_harbor})")
+
+    lines.append("")
+    orig, harbor = rates["original"], rates["harbor"]
+    if not orig or not harbor:
+        lines.append(f"{METRIC}: needs a complete run on both sides")
+        return False, lines, rates
+    overlap = ranges_overlap(orig, harbor)
+    lines.append(f"{METRIC}: original {fmt(mean_sem(orig))} | harbor {fmt(mean_sem(harbor))} | "
+                 f"ranges {'overlap' if overlap else 'DO NOT OVERLAP'}")
+    full = [r for r in all_runs if pass_rate(r, ids) is not None]
+    if len(ids) > 1 and all(r in full for r in sides["original"] + sides["harbor"]):
+        mean, low, high = paired_interval(sides["original"], sides["harbor"], ids)
+        lines.append(f"Per-item gap, Harbor minus original (mean and 95% t-interval over {len(ids)} items): "
+                     f"{mean:+.2f} [{low:+.2f}, {high:+.2f}]")
+    if complete and overlap:
+        lines.append("PARITY MATCH: data complete and the run ranges overlap")
+    elif complete:
+        lines.append("NO MATCH: data complete, but the run ranges do not overlap")
+    else:
+        lines.append("INCOMPLETE: no parity claim (see above)")
+    return complete and overlap, lines, rates
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--ids", type=Path, required=True)
-    ap.add_argument("--original", type=Path, nargs="+", required=True)
-    ap.add_argument("--harbor", nargs="+", required=True, help="job dir per run; retry jobs joined by commas")
-    ap.add_argument("--json", type=Path)
-    ap.add_argument("--export-dir", type=Path)
-    args = ap.parse_args(argv)
-    harbor = [[Path(p) for p in spec.split(",") if p] for spec in args.harbor]
-    for p in [args.ids, *args.original, *(d for dirs in harbor for d in dirs)]:
-        if not p.exists():
-            ap.error(f"{p} does not exist")
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--ids", type=Path, required=True, help="Item id list (one id per line, # comments)")
+    parser.add_argument("--original", action="append", default=[], type=Path, help="fork run folder")
+    parser.add_argument("--harbor", action="append", default=[], help="job dir[,retry job dir...]")
+    parser.add_argument("--json", type=Path, help="Write the metrics block for parity_experiment.json")
+    parser.add_argument("--accept-judge-rejections", action="store_true",
+                        help="Count judge requests the endpoint rejected (HTTP 400/422) as failed rules, as "
+                             "upstream does. Without it a run with such a request is not accepted")
+    args = parser.parse_args(argv)
+
     if args.json and args.json.exists():
-        args.json.unlink()
+        args.json.unlink()  # never leave an earlier block behind a failed comparison
+    ids = read_id_list(args.ids)
+    harbor_specs = [[Path(p) for p in spec.split(",") if p] for spec in args.harbor]
+    for path in [args.ids, *args.original, *(d for dirs in harbor_specs for d in dirs)]:
+        if not path.exists():
+            parser.error(f"{path} does not exist")
     try:
-        s = collect(args.ids, args.original, harbor)
-    except (DataError, OSError, ValueError) as exc:
+        sides = {
+            "original": [original_run(d, ids) for d in args.original],
+            "harbor": [harbor_run(dirs, ids) for dirs in harbor_specs],
+        }
+    except DataError as exc:
         print(f"collection stopped: {exc}", file=sys.stderr)
         return 1
-    if args.export_dir:
-        args.export_dir.mkdir(parents=True, exist_ok=True)
-        for side in ("original", "harbor"):
-            for i, run in enumerate(s[side]["runs"], 1):
-                rec = {"side": side, "trial": i, "pass_rate_pct": s[side]["pass_rate_pct_runs"][i - 1], **run}
-                (args.export_dir / f"result_{side}_trial{i}.json").write_text(json.dumps(rec, indent=2) + "\n")
-    if args.json:
+    ok, lines, rates = compare(ids, sides, accept_rejections=args.accept_judge_rejections)
+    print("\n".join(lines))
+    if args.json and ok:
+        block = [{
+            "benchmark_name": BENCHMARK,
+            "metric": METRIC,
+            "original": fmt(mean_sem(rates["original"])),
+            "harbor": fmt(mean_sem(rates["harbor"])),
+            "original_runs": [round(x, 4) for x in rates["original"]],
+            "harbor_runs": [round(x, 4) for x in rates["harbor"]],
+        }]
+        rejected = {side: [sum(len(v) for v in r["judge_rejected"].values()) for r in runs]
+                    for side, runs in sides.items()}
+        if any(n for counts in rejected.values() for n in counts):
+            # accepted with --accept-judge-rejections: the published record says so
+            block[0]["judge_requests_rejected"] = rejected
+            block[0]["judge_requests"] = {side: [r["judge_requests"] for r in runs] for side, runs in sides.items()}
         args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(s, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    for side in ("original", "harbor"):
-        agg = s[side]["pass_rate_pct"]
-        shown = f"{agg['mean']:.2f} +- {agg['sem']:.2f}" if agg and agg["sem"] is not None else str(agg)
-        print(f"{side:9s} pass rate {shown}  per run {s[side]['pass_rate_pct_runs']}")
-    print(f"range overlap{'' if s['complete'] else ' (provisional)'}: {s['ranges_overlap']}")
-    for w in s["warnings"]:
-        print("warning:", w)
-    if s["parity_match"]:
-        print("PARITY MATCH: data complete and the run ranges overlap")
-        return 0
-    if s["complete"]:
-        print("NO MATCH: data complete, but the run ranges do not overlap")
-        return 3
-    print("INCOMPLETE, no parity claim possible:")
-    for p in s["problems"]:
-        print("  -", p)
-    return 1
+        args.json.write_text(json.dumps(block, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@
         "adapted_benchmark_size": 911,
         "parity_benchmark_size": 70,
         "parity_sampling_rate": 0.0768,
-        "registry_benchmark_size": null,
+        "registry_benchmark_size": 911,
         "added_agents": [
           "None"
         ],
@@ -33,7 +33,7 @@
           "None"
         ],
         "parity_costs": "$8",
-        "notes": "All 911 LTBv1-eval items are adapted. Parity: Codex CLI 0.171.0 with openai/deepseek-v4.1-flash (reasoning effort high) on both sides, judge google/gemini-3.8-flash on OpenRouter, 70 items (one from each of 70 language pairs), 3 runs per side; upstream has no agent, so the original side is a fork of upstream (https://github.com/gloriaowowo/last-translation-benchmark/tree/c90784bbd283d73901aceefadffc2ce3ecdf19b3, branch harbor-parity; upstream code unchanged) whose agents/ runner runs Codex and scores with upstream's verification prompt and parser. Pass rate: original 13.33 ± 1.26, Harbor 12.38 ± 1.26; the run ranges overlap. The agent reaches a single-model relay with a run token, and the judge has its own key (harbor-framework/harbor#4838). During the runs the provider changed the served model snapshot and capped output at 8,192 tokens, and three interruptions were resumed; details and sensitivity checks are in the README. Oracle: 890 of 911; the judge fails one rule of the human reference on 21 items (listed in the README). parity_costs: about $8 at list prices (provider price unknown), details in the README. The references are public, so the agent phase has no network; Harbor allows the model endpoint for an installed agent."
+        "notes": "All 911 LTBv1-eval items are adapted. Parity: Codex CLI 0.171.0 with openai/deepseek-v4.1-flash (reasoning effort high) on both sides, judge google/gemini-3.8-flash on OpenRouter, 70 items (one from each of 70 language pairs), 3 runs per side; upstream has no agent, so the original side is a fork of upstream (https://github.com/gloriaowowo/last-translation-benchmark/tree/c90784bbd283d73901aceefadffc2ce3ecdf19b3, branch harbor-parity; upstream code unchanged) whose agents/ runner runs Codex and scores with upstream's verification prompt and parser. Pass rate: original 13.33 ± 1.26, Harbor 12.38 ± 1.26; the run ranges overlap. The agent reaches a single-model relay with a run token, and the judge has its own key (harbor-framework/harbor#4838). During the runs the provider changed the served model snapshot and capped output at 8,192 tokens, and three interruptions were resumed; details and sensitivity checks are in the README. Oracle: 890 of 911; the judge fails one rule of the human reference on 21 items (listed in the README). registry_benchmark_size is the 911 tasks the dataset PR registers (requested ID last-translation-benchmark/ltbv1, tag v1.0; the 70 parity tasks under tag parity). parity_costs: about $8 at list prices (provider price unknown), details in the README. The references are public, so the agent phase has no network; Harbor allows the model endpoint for an installed agent."
       }
     ]
   }

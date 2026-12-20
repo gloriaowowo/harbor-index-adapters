@@ -392,6 +392,11 @@ overlap. Run folders: https://huggingface.co/datasets/gigiiii2025/last-translati
   1040's reference "Lies won't last forever" fails the rule "lies will not last
   long". These are judge readings of the rules; the tasks stay in the dataset
   as upstream has them. None of the 21 is in the parity set.
+  A rule near the line can get another reading on another judge call: on
+  2026-12-20 the oracle ran again on the 70 parity tasks (current task files,
+  `google/gemini-3.8-flash` on OpenRouter, 133 judge requests) and passed 69;
+  the judge failed one rule of item 378's reference, which it had passed on
+  12-13. A no-op agent on the same 70 tasks scores 0.
 - **The agent can read its key.** An installed agent's shell commands can read
   the key and endpoint it runs with
   ([harbor-framework/harbor#4838](https://github.com/harbor-framework/harbor/issues/4838)).
@@ -399,7 +404,8 @@ overlap. Run folders: https://huggingface.co/datasets/gigiiii2025/last-translati
   Parity); the agent still sends its own requests to that relay, which answers
   with the same model.
 - **Item 378.** Upstream's own stored checks fail its reference on 1 of 4
-  rules; with `gemini-3.8-flash` it passes.
+  rules. `gemini-3.8-flash` passed all four on 12-13 (provider endpoint) and
+  failed one on 12-20 (OpenRouter).
 - **Agent setup.** Upstream makes one model call per item. The parity uses
   Codex on both sides, so the parity numbers compare the two harnesses with one
   agent; upstream's leaderboard numbers come from single calls.

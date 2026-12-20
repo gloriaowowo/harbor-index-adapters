@@ -457,3 +457,19 @@ def test_judge_keeps_line_endings_as_written(tmp_path, monkeypatch):
                 "--report", str(tmp_path / "score.json"), "--reward", str(tmp_path / "reward.txt")])
     assert json.loads((tmp_path / "score.json").read_text())["translation"] == "řádek 1\r\nřádek 2\r"
     assert seen[0] == upstream.verify_prompt(ITEM.source_text, "řádek 1\r\nřádek 2\r", ITEM.rules[0])
+
+
+def test_write_task_leaves_out_compiled_python_files(tmp_path):
+    cache = adapter.TEMPLATE_DIR / "tests" / "__pycache__"
+    made = not cache.exists()
+    cache.mkdir(exist_ok=True)
+    marker = cache / "judge.test-marker.pyc"
+    marker.write_bytes(b"x")
+    try:
+        task_dir = adapter.write_task(ITEM, tmp_path)
+    finally:
+        marker.unlink()
+        if made:
+            cache.rmdir()
+    assert not list(task_dir.rglob("__pycache__"))
+    assert not list(task_dir.rglob("*.pyc"))

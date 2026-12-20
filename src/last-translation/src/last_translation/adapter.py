@@ -171,7 +171,8 @@ def write_task(item: Item, out_dir: Path, overwrite: bool = True) -> Path:
         if not overwrite:
             return task_dir
         shutil.rmtree(task_dir)
-    shutil.copytree(TEMPLATE_DIR, task_dir)
+    # a test run leaves a compiled copy of judge.py in the template; it is no task file
+    shutil.copytree(TEMPLATE_DIR, task_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     toml_path = task_dir / "task.toml"
     toml_path.write_text(
         toml_path.read_text(encoding="utf-8")

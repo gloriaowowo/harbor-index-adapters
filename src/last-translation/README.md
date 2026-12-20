@@ -381,6 +381,8 @@ for its own item, that the judge API named one model and rejected no request
 counts then go into the metrics block), and claims parity only when every run scored every item and the run ranges
 overlap. Run folders: https://huggingface.co/datasets/gigiiii2025/last-translation-parity-experiments/tree/79c125a3114ca0ac5b48ee92dfaf2ca0faf68e90/adapters/last-translation/codex-parity.
 
+Dataset PR: https://github.com/harbor-framework/harbor-datasets/pull/387. Parity PR: https://huggingface.co/datasets/harborframework/parity-experiments/discussions/387 (empty for now: that repository is over its file limit, so the run folders are at the link above).
+
 ## Notes & Caveats
 
 - **Oracle: 890 of 911.** Jobs `ltb-oracle-911` plus `ltb-oracle-911-retry`

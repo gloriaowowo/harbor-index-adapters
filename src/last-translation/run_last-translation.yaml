@@ -1,4 +1,4 @@
-# Reference job config: oracle (the human reference translation) over all 911 tasks.
+# Reference job config: oracle (the human reference translation) over all 907 tasks.
 # The verifier asks an LLM judge each rule, so the judge's key is needed even for the oracle.
 #   (from src/last-translation)  uv run last-translation --output-dir ../../datasets/last-translation
 #   (from the repository root)

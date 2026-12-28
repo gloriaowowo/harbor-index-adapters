@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -550,8 +551,218 @@ def test_cli_shows_a_rejection_without_recorded_error_text(tmp_path, ids):
     assert "1 x HTTP 400: no error text recorded" in done.stdout and done.returncode == 1
 
 
+# ------------------------------------------------------------------- regrades
+def _regrade(source_job: Path, job: Path, replies: dict, judge_model: str = "other-judge") -> Path:
+    """What ``harbor jobs regrade`` writes: copied agent files, new verdicts, no agent run of its own."""
+    for n, source in enumerate(sorted(source_job.glob("*/result.json"))):
+        old = json.loads(source.read_text())
+        item = int(old["task_name"].rsplit("__", 1)[1])
+        trial_id = f"{source_job}-{item}"
+        source.write_text(json.dumps({**old, "id": trial_id}))
+        answer = source.parent / "artifacts" / "app" / "output" / "translation.txt"
+        _trial(job, item, 100 + n, answer.read_text() if answer.is_file() else None, replies[item],
+               judge_model=judge_model, ran=False, checksum="new")
+        trial = job / f"ltbv1-{item}__{100 + n}"
+        config = {"source_trial": {"action": "regrade", "type": "local", "trial_id": trial_id, "path": str(source.parent)}}
+        _rewrite(trial / "result.json",
+                 lambda r, e=old["exception_info"]: r.update(exception_info=e, config=config))  # exception carried over
+        (trial / "config.json").write_text(json.dumps(config))
+    config = json.loads((job / "config.json").read_text())
+    (job / "config.json").write_text(json.dumps({**config, "agents": [{"name": "oracle", "kwargs": {}}]}))
+    return job
+
+
+def test_regraded_job_takes_the_agent_from_its_source_and_the_verdicts_from_the_regrade(tmp_path):
+    source = _trial(tmp_path / "run1", 1, 0, "a", FAIL)
+    _trial(source, 2, 0, "b", PASS, exception="AgentTimeoutError")  # counts: a result of the agent
+    _trial(source, 3, 0, "c", PASS, exception="ApiConnectionError")  # does not count
+    job = _regrade(source, tmp_path / "run1-pro", {1: PASS, 2: FAIL, 3: PASS})
+    run = cp.harbor_run([job], [1, 2, 3])
+    assert run["scored"] == {1: True, 2: False}
+    assert run["not_counted"] == ["3: ApiConnectionError"]
+    identity = dict(next(iter(run["identities"])))
+    assert (identity["reasoning_effort"], identity["version"], identity["judge_model"]) == ("high", "0.171.0", "other-judge")
+
+
+def test_regraded_job_keeps_the_sources_changed_limits(tmp_path):
+    source = _trial(tmp_path / "run1", 1, 0, "a", PASS, multipliers={"agent_timeout_multiplier": 2.0})
+    run = cp.harbor_run([_regrade(source, tmp_path / "run1-pro", {1: PASS})], [1])
+    assert any("changed time limits" in p for p in run["problems"])
+
+
+@pytest.mark.parametrize("change, match", [
+    (lambda source, trial: (source / "artifacts/app/output/translation.txt").write_text("other"), "answer file differs"),
+    (lambda source, trial: [_rewrite(trial / name, lambda c: (c.get("config") or c)["source_trial"].update(trial_id=None))
+                            for name in ("config.json", "result.json")], "not the trial it was regraded"),
+    (lambda source, trial: (source / "config.json").write_text((trial / "config.json").read_text()), "regrade of a regrade"),
+    (lambda source, trial: (source / "result.json").unlink(), "is missing"),
+    (lambda source, trial: _rewrite(source / "result.json", lambda r: r.update(id="x")), "not the trial it was regraded"),
+    (lambda source, trial: _rewrite(source / "result.json", lambda r: r["agent_info"].update(version="0")), "agent differs"),
+    (lambda source, trial: _rewrite(trial / "config.json", lambda c: c["source_trial"].update(type="hub")), "only a local"),
+    (lambda source, trial: _rewrite(trial / "config.json", lambda c: c["source_trial"].update(trial_id="x")),
+     "name different source trials"),
+])
+def test_regrade_that_does_not_match_its_source_is_refused(tmp_path, change, match):
+    source = _trial(tmp_path / "run1", 1, 0, "a", PASS)
+    job = _regrade(source, tmp_path / "run1-pro", {1: PASS})
+    change(source / "ltbv1-1__0", job / "ltbv1-1__100")
+    with pytest.raises(cp.DataError, match=match):
+        cp.harbor_trial(job / "ltbv1-1__100")
+
+
+def test_a_copied_regrade_finds_its_source_next_to_it(tmp_path):
+    source = _trial(tmp_path / "here" / "run1", 1, 0, "a", FAIL)
+    _regrade(source, tmp_path / "here" / "run1-pro", {1: PASS})
+    (tmp_path / "here").rename(tmp_path / "there")
+    assert cp.harbor_run([tmp_path / "there" / "run1-pro"], [1])["scored"] == {1: True}
+    (tmp_path / "there" / "run1").rename(tmp_path / "there" / "other")
+    with pytest.raises(cp.DataError, match="is missing"):
+        cp.harbor_run([tmp_path / "there" / "run1-pro"], [1])
+
+
+@pytest.mark.parametrize("kind", ["RegradeError", "AgentTimeoutError"])  # the second one counts for an agent run
+def test_a_failed_regrade_does_not_count(tmp_path, kind):
+    source = _trial(tmp_path / "run1", 1, 0, "a", PASS)
+    job = _regrade(source, tmp_path / "run1-pro", {1: PASS})
+    _rewrite(job / "ltbv1-1__100" / "result.json", lambda r: r.update(
+        exception_info={"exception_type": kind, "exception_message": ""}, agent_execution={"started_at": "x"}))
+    assert cp.harbor_run([job], [1])["not_counted"] == [f"1: the regrade failed: {kind}"]
+
+
+@pytest.mark.parametrize("trial, why", [
+    ({"score": False}, "no score from the verifier"),
+    ({"score": False, "exception": "AgentTimeoutError"}, "no score from the verifier"),
+    ({"exception": "VerifierTimeoutError"}, "VerifierTimeoutError"),
+    ({"reward_valid": False}, "reward marked invalid"),
+    ({"reward": None}, "disagree"),
+    ({"judged": "b"}, "different text"),  # the stored answer changed after it was first judged
+])
+def test_a_regrade_of_an_attempt_that_did_not_count_does_not_count(tmp_path, trial, why):
+    source = _trial(tmp_path / "run1", 1, 0, "a", PASS, **trial)
+    run = cp.harbor_run([_regrade(source, tmp_path / "run1-pro", {1: PASS})], [1])
+    assert run["scored"] == {} and why in run["not_counted"][0]
+
+
+def test_a_job_with_regrades_and_normal_trials_is_refused(tmp_path):
+    source = _trial(tmp_path / "run1", 1, 0, "a", PASS)
+    job = _regrade(source, tmp_path / "run1-pro", {1: PASS})
+    _trial(job, 2, 0, "b", PASS)
+    with pytest.raises(cp.DataError, match="only some of them are regrades"):
+        cp.harbor_run([job], [1, 2])
+
+
+def test_an_inherited_agent_failure_counts_when_harbor_changes_its_other_fields(tmp_path):
+    source = _trial(tmp_path / "run1", 1, 0, "a", PASS, exception="AgentTimeoutError")
+    job = _regrade(source, tmp_path / "run1-pro", {1: PASS})
+    _rewrite(job / "ltbv1-1__100" / "result.json", lambda r: r["exception_info"].update(policy_override="x"))
+    assert cp.harbor_run([job], [1])["scored"] == {1: True}
+
+
+def test_a_new_timeout_with_the_sources_message_does_not_count(tmp_path):
+    source = _trial(tmp_path / "run1", 1, 0, "a", PASS, exception="AgentTimeoutError")
+    job = _regrade(source, tmp_path / "run1-pro", {1: PASS})
+    _rewrite(job / "ltbv1-1__100" / "result.json", lambda r: r["exception_info"].update(occurred_at="later"))
+    assert cp.harbor_run([job], [1])["not_counted"] == ["1: the regrade failed: AgentTimeoutError"]
+
+
+def test_a_failed_regrade_can_be_run_again_in_a_second_job(tmp_path, ids):
+    original, harbor = _sides(tmp_path, [((1, 1), (1, 1)), ((1, 0), (1, 1))])
+    runs = []
+    for n, h in enumerate(Path(h) for h in harbor):
+        jobs = [_regrade(h, tmp_path / f"{name}{n}", {1: PASS, 2: PASS}, judge_model=JUDGE) for name in ("pro", "again")]
+        for trial in jobs[0].glob("ltbv1-1__*"):  # failed before the answer was copied
+            (trial / "artifacts/app/output/translation.txt").unlink()
+            _rewrite(trial / "result.json", lambda r: r.update(
+                exception_info={"exception_type": "RuntimeError", "exception_message": "no container"}))
+        shutil.rmtree(next(jobs[1].glob("ltbv1-2__*")))
+        runs.append(",".join(map(str, jobs)))
+    done = _cli(tmp_path, ids, original, runs)
+    assert "the regrade failed: RuntimeError" in done.stdout and done.returncode == 0, done.stdout
+
+
+def test_a_regrade_on_unchanged_task_files_has_their_checksum(tmp_path):
+    source = _trial(tmp_path / "run1", 1, 0, "a", PASS, checksum="new")
+    assert cp.harbor_run([_regrade(source, tmp_path / "run1-pro", {1: PASS})], [1])["checksums"] == {1: {"new"}}
+
+
+def test_cli_refuses_two_regrades_of_one_run_and_sources_with_other_task_files(tmp_path, ids):
+    original, harbor = _sides(tmp_path, [((1, 1), (1, 1)), ((1, 0), (1, 1))])
+    harbor, replies = [Path(h) for h in harbor], {1: PASS, 2: PASS}
+    pro = [_regrade(h, tmp_path / f"pro{n}", replies, judge_model=JUDGE) for n, h in enumerate(harbor)]
+    assert _cli(tmp_path, ids, original, pro).returncode == 0
+    twice = _regrade(harbor[0], tmp_path / "again", replies, judge_model=JUDGE)
+    done = _cli(tmp_path, ids, original, [pro[0], twice])
+    assert "given more than once" in done.stdout and done.returncode == 1
+    copy = tmp_path / "copy"  # both jobs copied: another path, the same agent trials
+    shutil.copytree(harbor[0], copy / harbor[0].name)
+    shutil.copytree(twice, copy / "again")
+    for path in (copy / "again").glob("*/*.json"):
+        path.write_text(path.read_text().replace(f'"path": "{harbor[0]}', f'"path": "{copy / harbor[0].name}'))
+    done = _cli(tmp_path, ids, original, [pro[0], copy / "again"])
+    assert "same agent trials" in done.stdout and done.returncode == 1
+    _rewrite(next(harbor[1].glob("ltbv1-1__*")) / "result.json", lambda r: r.update(task_checksum="other"))
+    done = _cli(tmp_path, ids, original, pro)
+    assert "Item 1: Harbor trials ran on different task files" in done.stdout and done.returncode == 1
+
+
+def test_one_run_takes_one_scored_regrade_of_an_agent_trial(tmp_path):
+    source = _trial(tmp_path / "run1", 1, 0, "a", PASS)
+    jobs = [_regrade(source, tmp_path / name, {1: reply}, judge_model=JUDGE)
+            for name, reply in (("pro", PASS), ("again", FAIL))]
+    for order in (jobs, jobs[::-1]):  # without the check, the order decides the score
+        run = cp.harbor_run(order, [1])
+        assert any("judged again more than once" in p for p in run["problems"]), run["problems"]
+
+
+def test_a_regrade_counts_only_for_the_first_counted_attempt_of_its_source(tmp_path):
+    source = _trial(tmp_path / "run1", 1, 0, "first", FAIL, started="2026-12-13T05:00:00Z")
+    _trial(source, 1, 1, "second", PASS, started="2026-12-13T06:00:00Z")
+    job = _regrade(source, tmp_path / "pro", {1: PASS}, judge_model=JUDGE)
+    for trial in job.glob("ltbv1-1__*"):  # the helper names trials by item: one id per attempt here
+        origin = Path(json.loads((trial / "config.json").read_text())["source_trial"]["path"])
+        _rewrite(origin / "result.json", lambda r, n=origin.name: r.update(id=n))
+        for name in ("config.json", "result.json"):
+            _rewrite(trial / name, lambda r, n=origin.name: (r.get("config") or r)["source_trial"].update(trial_id=n))
+        if origin.name.endswith("__0"):
+            _rewrite(trial / "result.json", lambda r: r.update(
+                exception_info={"exception_type": "RuntimeError", "exception_message": "no container"}))
+    run = cp.harbor_run([job], [1])
+    assert 1 not in run["scored"] and any("only a later attempt was judged again" in p for p in run["problems"]), run
+    assert cp.compare([1], {"original": [], "harbor": [run]})[0] is False
+    again = tmp_path / "again"  # the first attempt judged again in a second job: its verdict counts, in any order
+    shutil.copytree(job, again)
+    for trial in again.glob("ltbv1-1__*"):
+        origin = json.loads((trial / "config.json").read_text())["source_trial"]["path"]
+        if origin.endswith("__0"):
+            _rewrite(trial / "result.json", lambda r: r.update(exception_info=None))
+        else:
+            shutil.rmtree(trial)
+    for order in ([job, again], [again, job]):
+        run = cp.harbor_run(order, [1])
+        assert run["scored"] == {1: True} and run["problems"] == [], run  # the regrade passed it
+
+
+def test_a_regrade_on_other_rules_than_its_source_is_refused(tmp_path):
+    source = _trial(tmp_path / "run1", 1, 0, "a", PASS)
+    job = _regrade(source, tmp_path / "pro", {1: PASS}, judge_model=JUDGE)
+    _rewrite(next(job.glob("ltbv1-1__*")) / "verifier" / "score.json",
+             lambda r: r["rules"][0].update(rule="another rule"))
+    with pytest.raises(cp.DataError, match="other rules than its source"):
+        cp.harbor_run([job], [1])
+
+
+def test_the_report_says_that_a_run_was_judged_again(tmp_path, ids):
+    original, harbor = _sides(tmp_path, [((1, 1), (1, 1)), ((1, 0), (1, 1))])
+    pro = [_regrade(Path(h), tmp_path / f"pro{n}", {1: PASS, 2: PASS}, judge_model=JUDGE) for n, h in enumerate(harbor)]
+    done = _cli(tmp_path, ids, original, pro)
+    assert done.returncode == 0, done.stdout
+    assert done.stdout.count("judged again (harbor jobs regrade)") == 2
+    assert "judged again on other task files than the agents ran on" in done.stdout
+    assert "judged again" not in _cli(tmp_path, ids, original, harbor).stdout
+
+
 def test_id_lists():
-    assert len(read_id_list(ROOT / "parity" / "parity_ids.txt")) == 70
+    assert len(read_id_list(ROOT / "parity" / "parity_ids.txt")) == 69
     assert len(read_id_list(ROOT / "parity" / "sanity_ids.txt")) == 6
 
 

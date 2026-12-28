@@ -14,6 +14,16 @@ One ``--original`` is one run of the fork's ``agents/`` runner (a folder with
 jobs, comma-separated, the run's own job first. A later folder only fills items
 that have no counted attempt yet.
 
+A Harbor job made by ``harbor jobs regrade`` (the stored answers judged again,
+no new agent run) is read together with its source job: whether an attempt
+counts, the agent, its settings and its limits come from the source trial, the
+verdicts from the regraded one, and both must hold the same answer file, the one
+the first judging recorded; an attempt that did not count before the regrade
+does not count after it. Per item, the new verdicts of the source job's first
+counted attempt are the ones that count, and one scored regrade of it is taken:
+a second one, or a regrade on other rules, is refused. The source job must be at the path the regrade recorded or, in a
+copy of the run folders, next to the regrade job.
+
 Metric (upstream scripts/41-score_leaderboard.py): pass rate (%), the share of
 the id list's items whose every verification rule passed.
 
@@ -166,7 +176,7 @@ def _item_of_case(case_id: str) -> int:
 def _new_run(name: str, folders: list[Path]) -> dict:
     return {"name": name, "folders": [str(f.resolve()) for f in folders], "scored": {}, "rules": {},
             "no_answer": [], "not_counted": [], "extra": set(), "identities": set(), "judge_served": set(),
-            "judge_requests": 0, "judge_rejected": {}, "judge_rejection_kinds": {}, "no_served_model": [], "checksums": {}, "problems": []}
+            "judge_requests": 0, "judge_rejected": {}, "judge_rejection_kinds": {}, "no_served_model": [], "checksums": {}, "trial_ids": [], "problems": [], "notes": []}
 
 
 def _add_identity(run: dict, identity: dict) -> None:
@@ -223,9 +233,42 @@ def original_run(run_dir: Path, ids: list[int]) -> dict:
 
 
 # ----------------------------------------------------------------- Harbor side
+def _recorded_source(trial_dir: Path) -> dict | None:
+    config_path = trial_dir / "config.json"
+    return _json(config_path).get("source_trial") if config_path.is_file() else None
+
+
+def regrade_source(trial_dir: Path) -> Path | None:
+    """The trial whose stored answer a ``harbor jobs regrade`` trial judged again; None for a normal trial."""
+    source = _recorded_source(trial_dir)
+    if source is None:
+        return None
+    if source.get("action") != "regrade" or source.get("type") != "local" or not source.get("path"):
+        raise DataError(f"{trial_dir}: only a local regrade of a job on this machine can be read")
+    if (_json(trial_dir / "result.json").get("config") or {}).get("source_trial") != source:
+        raise DataError(f"{trial_dir}: config.json and result.json name different source trials")
+    source_dir = Path(source["path"])
+    if not source_dir.is_dir():
+        source_dir = trial_dir.resolve().parent.parent / source_dir.parent.name / source_dir.name
+    if not (source_dir / "result.json").is_file():
+        raise DataError(f"{trial_dir}: its source trial {source_dir} is missing")
+    if not source.get("trial_id") or _json(source_dir / "result.json").get("id") != source["trial_id"]:
+        raise DataError(f"{trial_dir}: {source_dir} is not the trial it was regraded from")
+    if _recorded_source(source_dir) is not None:
+        raise DataError(f"{trial_dir}: a regrade of a regrade; regrade the agent's own job")
+    return source_dir
+
+
 def harbor_trial(trial_dir: Path) -> dict:
     """One Harbor trial: its item, and its score or why it does not count."""
     result = _json(trial_dir / "result.json")
+    source_dir = regrade_source(trial_dir)
+    if source_dir is not None:
+        return _regraded_trial(trial_dir, result, source_dir)
+    return _scored_trial(trial_dir, result, manifest_dir=trial_dir)
+
+
+def _scored_trial(trial_dir: Path, result: dict, manifest_dir: Path) -> dict:
     name = result.get("task_name") or ""
     if "__" not in name or not name.rsplit("__", 1)[1].isdigit():
         raise DataError(f"{trial_dir}/result.json: task_name {name!r} is not an LTB task")
@@ -234,6 +277,7 @@ def harbor_trial(trial_dir: Path) -> dict:
         "item": int(name.rsplit("__", 1)[1]),
         "started": result.get("started_at") or "",
         "checksum": result.get("task_checksum"),
+        "id": result.get("id"),
         "agent": {"agent": info.get("name"), "version": info.get("version"),
                   "model": (info.get("model_info") or {}).get("name")},
         "score": None,
@@ -254,7 +298,7 @@ def harbor_trial(trial_dir: Path) -> dict:
     if result.get("agent_execution") is None:
         return not_counted("the agent did not run")
     try:
-        manifest = _json(trial_dir / "artifacts" / "manifest.json")
+        manifest = _json(manifest_dir / "artifacts" / "manifest.json")
         collected = any(e.get("source") == ANSWER_DIR and e.get("status") == "ok" for e in manifest)
     except (DataError, AttributeError):
         collected = False
@@ -286,7 +330,49 @@ def harbor_trial(trial_dir: Path) -> dict:
     return trial
 
 
+def _regraded_trial(trial_dir: Path, result: dict, source_dir: Path) -> dict:
+    """A regraded trial: the agent's part from the source trial, the verdicts from the regrade.
+
+    It counts only when the source attempt counts, which includes that the
+    first judging recorded the answer both folders hold.
+    """
+    source = _json(source_dir / "result.json")
+    if source.get("task_name") != result.get("task_name") or source.get("agent_info") != result.get("agent_info"):
+        raise DataError(f"{trial_dir}: the task or agent differs from its source trial {source_dir}")
+    # A regrade carries over the exception of the source's agent; any other one is its own failure and never counts.
+    own, agents = (tuple((r.get("exception_info") or {}).get(k) for k in
+                         ("exception_type", "exception_message", "occurred_at")) for r in (result, source))
+    failed = any(own) and own != agents
+    if not failed and read_answer(source_dir / GRADED_ANSWER) != read_answer(trial_dir / GRADED_ANSWER):
+        raise DataError(f"{trial_dir}: its answer file differs from its source trial's {source_dir}")
+    first = _scored_trial(source_dir, source, manifest_dir=source_dir)
+    merged = {**result, "exception_info": None, "agent_execution": source.get("agent_execution"),
+              "started_at": source.get("started_at"), "id": source.get("id")}
+    trial = _scored_trial(trial_dir, merged, manifest_dir=source_dir)
+    trial["regraded"] = True
+    if trial["checksum"] != first["checksum"]:  # every run must have the same pair
+        trial["checksum"] = (f"{first['checksum']} judged again on {trial['checksum']}"
+                             if trial["checksum"] and first["checksum"] else None)
+    if not failed and first["score"] is not None and trial["score"] is not None \
+            and first["score"]["rules"] != trial["score"]["rules"]:
+        raise DataError(f"{trial_dir}: judged again on other rules than its source trial {source_dir}")
+    if failed:
+        trial.update(score=None, why=f"the regrade failed: {own[0]}")
+    elif first["score"] is None:
+        trial.update(score=None, why=first["why"])
+    return trial
+
+
+def _source_job(job_dir: Path) -> Path | None:
+    """The job a regrade job took its trials from (all of them from one job); None for a normal job."""
+    sources = {source and source.parent for source in (regrade_source(p.parent) for p in job_dir.glob("*/result.json"))}
+    if len(sources) > 1:
+        raise DataError(f"{job_dir}: its trials do not all come from one job, or only some of them are regrades")
+    return next(iter(sources), None)
+
+
 def _job_settings(job_dir: Path) -> dict:
+    job_dir = _source_job(job_dir) or job_dir  # a regrade job's own config names no agent
     config = _json(job_dir / "config.json")
     agents = config.get("agents") or [{}]
     if len(agents) != 1:
@@ -315,6 +401,18 @@ def harbor_run(job_dirs: list[Path], ids: list[int]) -> dict:
     """One Harbor run (a job and its retry jobs): each item's first counted trial."""
     run = _new_run(",".join(d.name for d in job_dirs), job_dirs)
     run["network"] = "model-host-only"  # the task's no-network policy plus the model host; extra hosts refused
+    sources = {d: source for d in job_dirs if (source := _source_job(d))}
+    run["folders"] += {str(source.resolve()) for source in sources.values()}
+    for d, source in sources.items():
+        run["notes"].append(f"{d.name}: the stored answers of {source.name}, judged again (harbor jobs regrade)")
+    # A regrade does not choose the attempt: per item, the first counted attempt of the source job(s) is the
+    # one whose new verdicts count, whatever the order or the content of the regrade folders.
+    first_counted: dict[int, str | None] = {}
+    for source in dict.fromkeys(sources.values()):
+        attempts = [_scored_trial(q.parent, _json(q), manifest_dir=q.parent) for q in sorted(source.glob("*/result.json"))]
+        for attempt in sorted(attempts, key=lambda a: a["started"]):
+            if attempt["score"] is not None:
+                first_counted.setdefault(attempt["item"], attempt["id"])
     settings = [_job_settings(d) for d in job_dirs]
     if any(s != settings[0] for s in settings):
         raise DataError(f"{job_dirs[0]}: the job and its retries were run with different settings")
@@ -329,6 +427,8 @@ def harbor_run(job_dirs: list[Path], ids: list[int]) -> dict:
         job_trials = [harbor_trial(p.parent) for p in sorted(job_dir.glob("*/result.json"))]
         trials += sorted(job_trials, key=lambda t: t["started"])
     agents = set()
+    regraded_ids: set = set()  # agent trials with a scored regrade in this run
+    later: set[int] = set()  # items with a scored regrade of another attempt than the first counted one
     for t in trials:
         item = t["item"]
         if item not in wanted:
@@ -340,8 +440,18 @@ def harbor_run(job_dirs: list[Path], ids: list[int]) -> dict:
         if score is None:
             run["not_counted"].append(f"{item}: {t['why']}")
             continue
+        if t.get("regraded"):
+            if t["id"] != first_counted.get(item):
+                later.add(item)
+                continue
+            if t["id"] in regraded_ids:
+                run["problems"].append(f"item {item}: the same agent trial was judged again more than once; "
+                                       f"give one regrade of it")
+            regraded_ids.add(t["id"])
         if item in run["scored"]:
             continue  # an earlier counted attempt is used
+        if t["id"]:
+            run["trial_ids"].append(t["id"])
         run["scored"][item] = score["pass"]
         run["rules"][item] = score["rules"]
         if score["no_answer"]:
@@ -350,6 +460,11 @@ def harbor_run(job_dirs: list[Path], ids: list[int]) -> dict:
         _count_judge_requests(run, item, score["judge_rules"])
         _add_identity(run, {**t["agent"], **score["judge"], "reasoning_effort": setting["reasoning_effort"],
                             "data_revision": HF_REVISION, "environment": setting["environment"]})
+    for item in sorted(later - set(run["scored"])):
+        run["problems"].append(f"item {item}: only a later attempt was judged again; judge its first counted "
+                               f"attempt again")
+    if any(isinstance(c, str) and " judged again on " in c for sums in run["checksums"].values() for c in sums):
+        run["notes"].append("judged again on other task files than the agents ran on (same rules)")
     if len(agents) > 1:
         run["problems"].append(f"trials of more than one agent or model: {sorted(agents)}")
     if setting["version"] is not None and any(dict(a).get("version") != setting["version"] for a in agents):
@@ -462,6 +577,8 @@ def compare(ids: list[int], sides: dict[str, list[dict]],
             if run.get("network") != "model-host-only":
                 complete = False
                 lines.append(f"         not limited to the model endpoint (network: {run.get('network')})")
+            for note in run["notes"]:
+                lines.append(f"         {note}")
             for problem in run["problems"]:
                 complete = False
                 lines.append(f"         {problem}")
@@ -496,6 +613,10 @@ def compare(ids: list[int], sides: dict[str, list[dict]],
     if len(set(folders)) != len(folders):
         complete = False
         lines.append("The same run or job folder was given more than once")
+    trial_ids = [t for r in all_runs for t in r["trial_ids"]]
+    if len(set(trial_ids)) != len(trial_ids):
+        complete = False
+        lines.append("Two Harbor runs hold the same agent trials (copies, or two regrades of one job)")
     identities = set().union(*(r["identities"] for r in all_runs)) if all_runs else set()
     if len(identities) > 1:
         complete = False

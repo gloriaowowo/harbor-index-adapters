@@ -5,13 +5,13 @@
 | | |
 |---|---|
 | Source | [zouharvi/last-translation-benchmark](https://github.com/zouharvi/last-translation-benchmark) at `dff5868`, data [zouhar/last-translation-benchmark](https://huggingface.co/datasets/zouhar/last-translation-benchmark) `data/v1.json` at revision `a483825` |
-| Tasks | **911**: every item of `LTBv1-eval`, the text-only evaluation subset |
+| Tasks | **907** of the 911 items of `LTBv1-eval`, the text-only evaluation subset (4 are left out, see [Excluded items](#excluded-items)) |
 | Task | Translate one hard input; write the translation to `/app/output/translation.txt` |
 | Metric | **Pass rate (%)**: an item passes when an LLM judge passes every one of its hand-written verification rules |
-| Judge | OpenAI-compatible chat model set by `LTB_JUDGE_MODEL` (required, no default); the parity runs used upstream's leaderboard judge, `google/gemini-3.8-flash` on OpenRouter |
+| Judge | OpenAI-compatible chat model set by `LTB_JUDGE_MODEL` (required, no default); the results here use `gemini-3.1-pro-preview`, one of upstream's six reference verifiers and the one whose verdicts upstream releases (field `verified`); upstream's leaderboard scorer is `gemini-3.8-flash` |
 | License | Code MIT, data CC BY 4.0 |
-| Parity | Codex CLI on both sides, 70 items, 3 runs per side: original 13.33 ± 1.26, Harbor 12.38 ± 1.26; the run ranges overlap |
-| Oracle | 890 of 911 pass; the judge fails the human reference of 21 items (listed under Notes) |
+| Parity | Codex CLI on both sides, 69 items, 3 runs per side: original 13.04 ± 1.45, Harbor 12.56 ± 2.11; the run ranges overlap |
+| Oracle | 906 of 907 human references pass in one run; the other one (673) passes 4 of 5 repeats |
 
 ## What is Last Translation Benchmark?
 
@@ -21,16 +21,17 @@ objectively (for example: *"Nurse must be translated to its male version
 (Krankenpfleger), not Krankenschwester."*). `LTBv1` has 3,456 items;
 `LTBv1-eval` is the 911 text-only items meant for evaluation.
 
-| LTBv1-eval | |
-|---|---|
-| Items | 911 |
-| Language pairs | 117 (86 source languages, 21 target languages; 622 items into English) |
-| Rules per item | 1 to 10 (median 1; 1,693 in all) |
-| References | one human translation per item |
+| | LTBv1-eval | This adapter |
+|---|---|---|
+| Items | 911 | 907 |
+| Language pairs | 117 (86 source languages, 21 target languages) | same |
+| Items into English | 622 | 619 |
+| Rules per item | 1 to 10 (median 1; 1,693 in all) | 1 to 10 (median 1; 1,682 in all) |
+| References | one human translation per item | same |
 
 Upstream scores a model with one translation call per item (one user message,
 `seed=0`), then one judge call per rule; the reply's last word decides pass or
-fail (`scripts/41-score_leaderboard.py`).
+fail, or the whole reply when the last word is neither (`scripts/41-score_leaderboard.py`).
 
 ## Adapter Features
 
@@ -55,19 +56,18 @@ fail (`scripts/41-score_leaderboard.py`).
   status and what the error body says (type, code, param, message, and the
   provider's reason from the error metadata; the key is removed), and
   `collect_parity.py` prints them and does not accept a run with
-  a rejected request until someone has looked at it. The parity runs have
-  none in 666 judge requests; the rejection path has run only against a local
+  a rejected request until someone has looked at it. The parity results have
+  none in 642 judge requests; the rejection path has run only against a local
   stub.
 - **Outages are rerun.** Timeouts, 408/409/429 and 5xx are retried; if the
-  judge stays unreachable, the trial has no valid reward and is run again (the
-  original-side runner does the same). Each judge request has 120 s and
-  6 tries. (The parity runs used 600 s per request; judging all rules of
-  an item never took more than 50 s, so the shorter limit changes no result.)
-- **Splits.** `full` (911), `parity` (70: one item from each of 70 language
+  judge stays unreachable, the trial gets no reward. Run it again with
+  `harbor jobs resume -p <job> -f RewardFileNotFoundError`; the original-side
+  runner has the same rule. Each judge request has 120 s and 6 tries.
+- **Splits.** `full` (907), `parity` (69: one item from each of 69 language
   pairs), `sanity` (6). The id lists in `parity/` are the splits: `--split parity`
-  and the original-side runner read the same file. (The lists were drawn with
-  a fixed seed; a unit test, which needs the data file, keeps the sampler
-  and the files equal.)
+  and the original-side runner read the same file. (The lists were drawn from
+  all 911 items with a fixed seed, and the excluded items then left out; a unit
+  test, which needs the data file, keeps the sampler and the files equal.)
 
 ## Generated Task Structure
 
@@ -94,9 +94,13 @@ The verifier calls the judge, so every run needs the judge's endpoint and key:
 export OPENAI_API_KEY=...                # key for the judge endpoint
 export OPENAI_BASE_URL=...               # OpenAI-compatible endpoint (default https://api.openai.com/v1)
 export LTB_JUDGE_MODEL=...               # the judge model's name at that endpoint; required, no default
-                                         # (parity runs: google/gemini-3.8-flash at https://openrouter.ai/api/v1)
+                                         # (results here: gemini-3.1-pro-preview at https://app.ppapi.ai/v1, the
+                                         #  Harbor team's API proxy; on OpenRouter: google/gemini-3.1-pro-preview)
 
-# Oracle on all 911 tasks
+# From the registry, once the dataset is published
+harbor run -d last-translation-benchmark/ltbv1 -a <agent> -m <model>
+
+# Oracle on all 907 tasks
 harbor run -c src/last-translation/run_last-translation.yaml
 
 # Any agent on one task
@@ -112,51 +116,72 @@ judge keeps `OPENAI_API_KEY` / `OPENAI_BASE_URL`.
 
 ```bash
 cd src/last-translation
-uv run last-translation --output-dir ../../datasets/last-translation                       # all 911
-uv run last-translation --split parity --output-dir ../../datasets/last-translation-parity  # 70
+uv run last-translation --output-dir ../../datasets/last-translation                       # all 907
+uv run last-translation --split parity --output-dir ../../datasets/last-translation-parity  # 69
 uv run last-translation --split sanity --output-dir ../../datasets/last-translation-sanity  # 6
 ```
 
 The data file is downloaded once at the pinned revision and checked against its
-sha256; `--data-path` takes a local copy.
+sha256; `--data-path` takes a local copy. An output folder that an earlier
+version filled with all 911 tasks needs `--overwrite`, which also removes the
+four excluded tasks.
 
 ## Comparison with Original Benchmark (Parity)
 
-**Result: the run ranges overlap.** Original 13.33 ± 1.26, Harbor 12.38 ± 1.26
+**Result: the run ranges overlap.** Original 13.04 ± 1.45, Harbor 12.56 ± 2.11
 (pass rate in %, mean ± sample SEM over 3 runs).
 
 | Agent | Model | Metric | Runs | Dataset Size | Original (mean ± SEM) | Harbor (mean ± SEM) |
 |---|---|---|---|---|---|---|
-| codex@0.171.0 | openai/deepseek-v4.1-flash | Pass rate (%) | 3 | 70 of 911 (7.7%) | 13.33 ± 1.26 | 12.38 ± 1.26 |
+| codex@0.171.0 | openai/deepseek-v4.1-flash | Pass rate (%) | 3 | 69 of 907 (7.6%) | 13.04 ± 1.45 | 12.56 ± 2.11 |
 
 | Run | Original | Harbor |
 |---|---|---|
-| 1 | 11.43 (8 of 70) | 14.29 (10 of 70) |
-| 2 | 15.71 (11 of 70) | 10.00 (7 of 70) |
-| 3 | 12.86 (9 of 70) | 12.86 (9 of 70) |
-| Range | 11.43 to 15.71 | 10.00 to 14.29 |
+| 1 | 11.59 (8 of 69) | 15.94 (11 of 69) |
+| 2 | 15.94 (11 of 69) | 8.70 (6 of 69) |
+| 3 | 11.59 (8 of 69) | 13.04 (9 of 69) |
+| Range | 11.59 to 15.94 | 8.70 to 15.94 |
 
-Judge: the API reported `google/gemini-3.8-flash` for all 666 judge requests
-(original 341, Harbor 325) and rejected none.
+Per-item gap, Harbor minus original, mean and 95% t-interval over the 69
+items: −0.48 [−3.98, +3.02]. After the reruns of interrupted attempts, every
+item has one counted attempt per run and side; 62 of the 414 left no answer
+and count as failed (original 28, Harbor 34).
 
-Code since the runs: three changes to the judge code, none of which changes a
-score. The request limit was 600 s (now 120 s; no item's judging took more
-than 50 s), the judge model name had a default (the runs set it explicitly),
-and the error text of a rejected request was not stored (none was rejected).
-The task files the Harbor runs used differ from the current ones only in
-`tests/judge.py` and in the `task.toml` lines for these settings.
+**Two judgings.** The agents ran once, 2026-12-16 to 2026-12-18, on 70 items,
+judged as they ran with `google/gemini-3.8-flash`, upstream's leaderboard
+judge. On 2026-12-27 the stored answers of both sides were judged again with
+`gemini-3.1-pro-preview`, and item 378 left the comparison because its human
+reference fails that judge in 4 of 5 repeats ([Excluded items](#excluded-items)).
+Its attempts fail on both sides in every run under both judges, so leaving it
+out changes no run's number of passes, only the denominator. The results above are from the second judging. All
+three views agree:
 
-Per-item gap, Harbor minus original, mean and 95% t-interval over the 70
-items: −0.95 [−5.23, +3.32]. Every run scored all 70 items on both sides.
+| Judge | Items | Original | Harbor | Run ranges overlap |
+|---|---|---|---|---|
+| `gemini-3.8-flash` | 70 | 13.33 ± 1.26 | 12.38 ± 1.26 | yes |
+| `gemini-3.1-pro-preview` | 70 | 12.86 ± 1.43 | 12.38 ± 2.08 | yes |
+| **`gemini-3.1-pro-preview`** | **69** | **13.04 ± 1.45** | **12.56 ± 2.11** | **yes** |
+
+The two judges give the same verdict on 355 of the 358 attempts that have an
+answer; the other 62 are empty and fail without a judge call. In the second
+judging the API reported `gemini-3.1-pro-preview` for all 642 judge requests on
+the 69 items (original 329, Harbor 313) and rejected none.
+
+The task files of the agent runs differ from the current ones only in
+`tests/judge.py` and in the `task.toml` lines for the judge's settings (time
+limits, required judge model name). The second judging used the current files.
 
 Four things a reader should know, each detailed below:
 
 | Topic | Short version |
 |---|---|
-| Agent endpoint | The agent reaches a relay that serves one model; the judge has its own key |
+| Agent endpoint | The agent reaches a relay that serves one model and never holds a provider key |
 | Provider changes | The provider changed the served model snapshot during run 1 and capped output length during run 2 |
 | Interruptions | Three; attempts they cut short were run again; one item of run 3 was treated unevenly |
 | Agent self-calls | The agent's shell commands also called the relay: the same model, on both sides |
+
+Pass rates below are for the 69 items and the second judging. The relay log,
+self-call and interruption records cover all 70 items the agents ran on.
 
 ### Settings
 
@@ -177,12 +202,23 @@ answer with upstream's verification prompt and parser.
 | Agent endpoint | Single-model relay (`--agent-base-url`, `--agent-api-key-name`) | Same relay (`--base-url`, `--api-key-name`) |
 | Network while the agent works | The relay's host only (Harbor's egress sidecar, used unchanged by the fork) | same |
 | Time limits | Agent 900 s, Codex install 1,800 s | same |
-| Judge | `google/gemini-3.8-flash` on OpenRouter, upstream's verification prompt and parser, one call per rule; run on the host | same, in the separate verifier |
-| Items | 70 (`parity/parity_ids.txt`) | same |
-| Runs | 3, 2026-12-16 to 2026-12-18 (UTC); both sides of a run at the same time | same |
+| Judge | `gemini-3.1-pro-preview` at `https://app.ppapi.ai/v1`, upstream's verification prompt and parser, one call per rule; run on the host | same, in the separate verifier |
+| Items | 69 (`parity/parity_ids.txt`) | same |
+| Runs | 3, 2026-12-16 to 2026-12-18 (UTC); both sides of a run at the same time; judged 2026-12-27 | same |
 
-The judge model and provider are the ones upstream's scorer uses
-(`scripts/41-score_leaderboard.py`: `google/gemini-3.8-flash` through OpenRouter).
+**Why this judge.** Upstream uses several judge models. Six models check each
+human reference (`scripts/20c-verify_by_extra_models.py`). An item can enter
+`LTBv1-eval` only when its reference passes every rule under at least 75% of
+the models that gave a complete set of verdicts
+(`scripts/03a-prepare_release.py`).
+Of the six, upstream releases the verdicts of Gemini 3.1 Pro with the data
+(field `verified`). `gemini-3.8-flash` scores the leaderboard
+(`scripts/41-score_leaderboard.py`). The first oracle run here used the
+leaderboard judge and failed 21 of the 911 human references (2026-12-13).
+The judge was changed after that run, to the model whose verdicts on the
+references are public; the change was put to the reviewers on the adapter PR
+on 2026-12-25, before the second judging. Pass rates under this judge are not
+on the same scale as upstream's leaderboard numbers.
 
 ### Agent endpoint: a single-model relay
 
@@ -194,8 +230,8 @@ A first set of runs, where agent and judge shared one multi-model key, showed
 such calls on both sides; those runs are not reported here.
 
 In the reported runs the agent gets the address of a relay and a run token.
-The relay holds the provider key (`https://app.ppapi.ai/v1`); the judge's key
-is a different one that the agent never receives.
+The relay holds the provider key (`https://app.ppapi.ai/v1`); the agent never
+receives that key or the judge's.
 
 | Relay rule | Detail |
 |---|---|
@@ -248,16 +284,16 @@ run). Run 1 and runs 2 and 3 differ in provider state.
 The cap cuts long reasoning, Codex stops with `Incomplete response returned,
 reason: max_output_tokens`, and the attempt is scored with whatever is in the
 answer file (the rule below). Such endings: Harbor 0 / 14 / 13, original
-1 / 11 / 6 in runs 1 / 2 / 3. Over runs 2 and 3 that is 27 of 140 against 17
-of 140 (Fisher's exact test, two-sided, p = 0.14).
+1 / 11 / 6 in runs 1 / 2 / 3. Over runs 2 and 3 that is 27 of 138 against 17
+of 138 (Fisher's exact test, two-sided, p = 0.14).
 
 The result without these attempts:
 
 | | Original | Harbor |
 |---|---|---|
-| All 70 items (reported) | 11.43 / 15.71 / 12.86 = 13.33 ± 1.26 | 14.29 / 10.00 / 12.86 = 12.38 ± 1.26 |
-| Without the 22 items that had such an ending in any run on any side (48 items) | 12.50 / 18.75 / 12.50 = 14.58 ± 2.08 | 12.50 / 14.58 / 16.67 = 14.58 ± 1.20 |
-| Without the affected attempts only, per run | 11.59 / 18.64 / 14.06 | 14.29 / 12.50 / 14.04 |
+| All 69 items (reported) | 11.59 / 15.94 / 11.59 = 13.04 ± 1.45 | 15.94 / 8.70 / 13.04 = 12.56 ± 2.11 |
+| Without the 22 items that had such an ending in any run on any side (47 items) | 12.77 / 19.15 / 12.77 = 14.89 ± 2.13 | 14.89 / 12.77 / 17.02 = 14.89 ± 1.23 |
+| Without the affected attempts only, per run | 11.76 / 18.97 / 12.70 | 15.94 / 10.91 / 14.29 |
 
 The run ranges overlap in all three rows.
 
@@ -313,7 +349,7 @@ sides while they worked on this item.
 | Harbor | The attempt ran 21:28 to 21:43, the last minutes into the provider outage, and ended at the time limit | Failed (the time-limit rule) |
 | Original | The attempt that started at 21:35 was stopped by the watchdog; the item ran again after the resume | Passed |
 
-Without this item, run 3 is 11.59 (original) and 13.04 (Harbor); the ranges
+Without this item, run 3 is 10.29 (original) and 13.24 (Harbor); the ranges
 still overlap.
 
 ### Cost
@@ -322,23 +358,26 @@ still overlap.
 |---|---|---|
 | Codex, original side, 3 runs | 36.3M input (34.8M cached), 1.86M output | about $2.9 |
 | Codex, Harbor side, 3 runs | 39.6M input (37.9M cached), 2.25M output | about $3.5 |
-| Judge, parity, both sides | 666 calls, ~130 input + ~150 output each | about $0.4 |
-| Judge, oracle on 911 and sanity checks | ~1,720 calls | about $1.1 |
-| **Total** | | **about $8** |
+| First judging, `gemini-3.8-flash`: parity, oracle on 911, sanity checks | about 2,390 calls | about $1.5 |
+| Second judging, `gemini-3.1-pro-preview`: parity | 666 calls | about $3 |
+| Second judging, `gemini-3.1-pro-preview`: oracle on 911, repeats | about 1,800 calls | about $9 |
+| **Total** | | **about $20** |
 
 The provider's price for `deepseek-v4.1-flash` is unknown. The estimate uses
 the list price most providers in LiteLLM's table give for it ($0.30 / M input,
 $0.006 / M cached input, $1.20 / M output) and LiteLLM's `gemini-3.8-flash`
-price ($0.75 / M input, $3.75 / M output). Token counts come from Codex's
+price ($0.75 / M input, $3.75 / M output). The second judging is what the
+provider billed, about $0.005 per call. Token counts come from Codex's
 session files of the counted attempts. The agents' own calls to the relay
-(about 1,860 requests) and the uncounted attempts are outside the estimate.
+(about 1,860 requests), the uncounted attempts, the first set of runs with a
+shared key (not reported) and the offline reference run are outside the estimate.
 Harbor's `cost_usd` is empty because LiteLLM has no price for
 `openai/deepseek-v4.1-flash`.
 
 ### Reproduce
 
 The relay (`proxy.py`), the run script with its watchdog and the helper that
-sets aside interrupted trials are stored with the run folders: https://huggingface.co/datasets/gigiiii2025/last-translation-parity-experiments/tree/79c125a3114ca0ac5b48ee92dfaf2ca0faf68e90/adapters/last-translation/codex-parity.
+sets aside interrupted trials are stored with the run folders: https://huggingface.co/datasets/gigiiii2025/last-translation-parity-experiments/tree/a49b6c50ce2f82c3c0608420918295cf4a9f1dc5/adapters/last-translation/codex-parity.
 
 ```bash
 # 1. Relay, on a host the agent containers can reach and that runs nothing else
@@ -350,8 +389,8 @@ python3 proxy.py
 
 # 2. Judge and agent settings, for both sides
 export OPENAI_API_KEY=...                           # the judge's key
-export OPENAI_BASE_URL=https://openrouter.ai/api/v1
-export LTB_JUDGE_MODEL=google/gemini-3.8-flash
+export OPENAI_BASE_URL=...                          # used here: https://app.ppapi.ai/v1 (the Harbor team's API proxy)
+export LTB_JUDGE_MODEL=gemini-3.1-pro-preview       # on OpenRouter: google/gemini-3.1-pro-preview
 export LTB_AGENT_API_KEY=<the run token>
 
 # 3. Harbor side, run i (from the repository root)
@@ -363,7 +402,7 @@ uv run --project src/last-translation --extra parity harbor run -y \
 # 4. Original side, run i (from the fork's root; start again with the same --run-name to resume)
 uv run python -m agents.codex_agent --model deepseek-v4.1-flash --reasoning-effort high \
   --agent-base-url http://<relay host>:8787/v1 --agent-api-key-name LTB_AGENT_API_KEY \
-  --judge-model google/gemini-3.8-flash --data <v1.json> --case-ids-file <adapter>/parity/parity_ids.txt \
+  --judge-model gemini-3.1-pro-preview --data <v1.json> --case-ids-file <adapter>/parity/parity_ids.txt \
   -e docker --num-workers 2 --setup-timeout-sec 1800 --output-dir jobs --run-name codex-relay-run1
 
 # 5. Compare (from src/last-translation)
@@ -373,41 +412,60 @@ uv run --extra parity python parity/collect_parity.py --ids parity/parity_ids.tx
   --json metrics.json
 ```
 
-`collect_parity.py` re-checks every judge verdict with upstream's parser,
+These steps judge each answer as the run goes. Judging stored answers again, as
+done here on 2026-12-27, leaves the agent's part as it is:
+
+```bash
+# Harbor side (from the repository root); then give collect_parity.py the new job folder.
+# For our own runs, <parity tasks> are the 70 tasks this adapter generated at commit cc01c19.
+harbor jobs regrade jobs/codex-relay-run1 -p <parity tasks> --job-name codex-relay-run1-pro
+```
+
+On the original side, `rejudging/rejudge_original.py` (stored with the run
+folders) calls the fork's judge code on each stored `translation.txt`. Start it
+again to resume: cases the new judge has scored are skipped.
+
+The published numbers come from the stored run folders (link below; each
+`-pro` folder next to the folder it was judged again from):
+
+```bash
+# from src/last-translation; <runs> = adapters/last-translation/codex-parity of the download
+uv run --extra parity python parity/collect_parity.py --ids parity/parity_ids.txt \
+  --original <runs>/original_parity/codex-relay-run1-pro --original <runs>/original_parity/codex-relay-run2-pro \
+  --original <runs>/original_parity/codex-relay-run3-pro \
+  --harbor <runs>/harbor_parity/codex-relay-run1-pro --harbor <runs>/harbor_parity/codex-relay-run2-pro \
+  --harbor <runs>/harbor_parity/codex-relay-run3-pro
+```
+
+`collect_parity.py` reads a regrade job together with its source job and checks
+that both hold the same answer and rules; per item it takes the new verdicts of
+the source job's first counted attempt. It re-checks every judge verdict with upstream's parser,
 checks that all runs share one Codex version, model, judge, judge endpoint,
-upstream commit (this adapter's) and data revision, that every score file is
-for its own item, that the judge API named one model and rejected no request
+upstream commit (this adapter's) and, on the original side, data revision, that
+every score file is for its own item, that the judge API named one model and rejected no request
 (a rejected request can be accepted with `--accept-judge-rejections`; the
 counts then go into the metrics block), and claims parity only when every run scored every item and the run ranges
-overlap. Run folders: https://huggingface.co/datasets/gigiiii2025/last-translation-parity-experiments/tree/79c125a3114ca0ac5b48ee92dfaf2ca0faf68e90/adapters/last-translation/codex-parity.
+overlap. Run folders: https://huggingface.co/datasets/gigiiii2025/last-translation-parity-experiments/tree/a49b6c50ce2f82c3c0608420918295cf4a9f1dc5/adapters/last-translation/codex-parity.
 
-Dataset PR: https://github.com/harbor-framework/harbor-datasets/pull/387. Parity PR: https://huggingface.co/datasets/harborframework/parity-experiments/discussions/387 (empty for now: that repository is over its file limit, so the run folders are at the link above).
+Adapter PR: https://github.com/harbor-index/adapters/pull/71. Dataset PR: https://github.com/harbor-framework/harbor-datasets/pull/387. Parity PR: https://huggingface.co/datasets/harborframework/parity-experiments/discussions/387 (empty for now: that repository is over its file limit, so the run folders are at the link above).
 
 ## Notes & Caveats
 
-- **Oracle: 890 of 911.** Jobs `ltb-oracle-911` plus `ltb-oracle-911-retry`
-  (141 items whose judge was unreachable during a DNS outage), judged with
-  `gemini-3.8-flash` on the provider endpoint on 2026-12-12 and 12-13, before the parity
-  judge moved to OpenRouter. The judge fails one rule of the human reference
-  on 21 items: 578, 957, 1040, 1313, 1372, 1718, 2023, 2726, 2762, 2987, 3000,
-  3165, 3167, 3999, 4108, 4214, 4220, 4836, 5017, 5053, 5126. Example: item
-  1040's reference "Lies won't last forever" fails the rule "lies will not last
-  long". These are judge readings of the rules; the tasks stay in the dataset
-  as upstream has them. None of the 21 is in the parity set.
-  A rule near the line can get another reading on another judge call: on
-  2026-12-20 the oracle ran again on the 70 parity tasks (current task files,
-  `google/gemini-3.8-flash` on OpenRouter, 133 judge requests) and passed 69;
-  the judge failed one rule of item 378's reference, which it had passed on
-  12-13. A no-op agent on the same 70 tasks scores 0.
+- **Oracle: 906 of 907.** Job `ltb-oracle-911-pro` (2026-12-27, `harbor run`,
+  Docker, all 911 tasks, 0 errors), read without the four excluded items. The
+  one failure is item 673. The judge is an LLM and can read a borderline rule
+  either way, so another run can fail a different reference or two. This is
+  below the guide's 100%: item 673 is kept because its reference passes 4 of 5
+  repeats ([Excluded items](#excluded-items)). With upstream's leaderboard
+  judge, `gemini-3.8-flash`, 890 of the 911 references passed (2026-12-13 UTC,
+  job `ltb-oracle-911` and its retry). A missing or empty answer fails every
+  rule without a judge call: the 62 such attempts of the parity runs all score 0.
 - **The agent can read its key.** An installed agent's shell commands can read
   the key and endpoint it runs with
   ([harbor-framework/harbor#4838](https://github.com/harbor-framework/harbor/issues/4838)).
   The parity runs give the agent a single-model relay and a run token (see
   Parity); the agent still sends its own requests to that relay, which answers
   with the same model.
-- **Item 378.** Upstream's own stored checks fail its reference on 1 of 4
-  rules. `gemini-3.8-flash` passed all four on 12-13 (provider endpoint) and
-  failed one on 12-20 (OpenRouter).
 - **Agent setup.** Upstream makes one model call per item. The parity uses
   Codex on both sides, so the parity numbers compare the two harnesses with one
   agent; upstream's leaderboard numbers come from single calls.
@@ -421,8 +479,39 @@ Dataset PR: https://github.com/harbor-framework/harbor-datasets/pull/387. Parity
   every call here is fresh, so repeated runs are independent samples.
 - **Public answers.** References are public on Hugging Face, so the agent phase
   has no network. Harbor still allows the model endpoint of an installed agent.
-- **Not adapted.** The 2,545 other `LTBv1` items: those with images, audio or
-  video, and those outside the eval subset.
+- **Not adapted.** The 4 excluded items, and the 2,545 `LTBv1` items outside the
+  eval subset or with images, audio or video.
+
+### Excluded items
+
+Four items are not adapted, because the judge fails their human reference in
+most of five repeats, so a model's verdict on them cannot be relied on.
+Upstream's released Gemini 3.1 Pro verdicts pass three of these references and
+fail the same rule of 378.
+
+All 911 references went through two full runs with `gemini-3.1-pro-preview`:
+offline with this adapter's `judge.py` (2026-12-20 and 12-24, through Google
+Colab's model proxy, `google.colab.ai`, base URL
+`https://mp.kaggle.net/models/openapi`) and with `harbor run` (2026-12-27,
+`https://app.ppapi.ai/v1`). Each reference that failed in either run was judged
+five more times at the second endpoint. An item is left out when its reference
+fails most of the five. The rule was set after the two full runs, because the
+set of failing references changed between them: only 4220 failed in both.
+
+| Item | Rule the judge failed (abridged) | Offline | `harbor run` | Passes in 5 repeats | |
+|---|---|---|---|---|---|
+| 3999 | blavák refers to a person from Bratislava | fail | pass | 0 | left out |
+| 378 | identify jhamela as chaos/problem, machana is to cause | pass | fail | 1 | left out |
+| 4220 | "a lega tei de curmei" should be translated as "make up excuses to get out of doing something" | fail | fail | 1 | left out |
+| 4465 | "Prokaryotic" is translated as "Prokariotske", "eukaryotic" as "eukariotske" | fail | pass | 2 | left out |
+| 673 | conveys a bride receiving expensive traditional gifts, a lavish dowry or a substantial courtship offering | pass | fail | 4 | kept |
+| 2023 | the third occurrence is an abstract noun naming a flaw | fail | pass | 4 | kept |
+
+| | Before exclusion | After exclusion |
+|---|---|---|
+| Oracle, 2026-12-27 | 908 of 911 | 906 of 907 |
+| Parity, original | 12.86 ± 1.43 (70 items) | 13.04 ± 1.45 (69 items) |
+| Parity, Harbor | 12.38 ± 2.08 (70 items) | 12.56 ± 2.11 (69 items) |
 
 ## Installation / Prerequisites
 

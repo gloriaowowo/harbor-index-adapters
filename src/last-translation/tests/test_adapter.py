@@ -145,18 +145,36 @@ def test_splits_are_fixed_and_match_the_id_lists(items):
     assert adapter.ID_LISTS == {"parity": ROOT / "parity" / "parity_ids.txt", "sanity": ROOT / "parity" / "sanity_ids.txt"}
     assert [it.id for it in parity] == adapter.read_id_list(ROOT / "parity" / "parity_ids.txt")
     assert [it.id for it in sanity] == adapter.read_id_list(ROOT / "parity" / "sanity_ids.txt")
-    # how the lists were drawn
-    assert parity == adapter.stratified_sample(items, adapter.PARITY_SIZE)
+    # how the lists were drawn: from all eval items, the excluded ones then left out
+    drawn = adapter.stratified_sample(items, adapter.PARITY_SIZE)
+    assert parity == [it for it in drawn if it.id not in adapter.EXCLUDED_IDS]
     assert sanity == adapter.stratified_sample(items, adapter.SANITY_SIZE, seed=adapter.SAMPLE_SEED + 1)
-    assert len(parity) == adapter.PARITY_SIZE and len(sanity) == adapter.SANITY_SIZE
+    assert len(drawn) == adapter.PARITY_SIZE and len(parity) == 69 and len(sanity) == adapter.SANITY_SIZE
     pairs = {it.pair for it in items}
     if len(pairs) <= adapter.PARITY_SIZE:
-        assert {it.pair for it in parity} == pairs  # every language pair at least once
+        assert {it.pair for it in drawn} == pairs  # every language pair at least once
     assert adapter.select(items, "parity") == parity  # deterministic
 
 
-def test_full_split_is_every_item(items):
-    assert adapter.select(items, "full") == items
+def test_full_split_is_every_item_but_the_excluded_ones(items):
+    full = adapter.select(items, "full")
+    assert adapter.EXCLUDED_IDS == {378, 3999, 4220, 4465} <= {it.id for it in items}
+    assert full == [it for it in items if it.id not in adapter.EXCLUDED_IDS] and len(full) == 907
+    assert {it.pair for it in full} == {it.pair for it in items}  # no language pair is lost
+
+
+def test_an_excluded_item_cannot_be_generated(items, tmp_path):
+    with pytest.raises(ValueError, match="excluded from this adapter"):
+        adapter.generate(tmp_path, data_path=_data_path(), task_ids=["378"])
+    assert not list(tmp_path.iterdir())
+
+
+def test_overwrite_removes_excluded_tasks_of_an_earlier_version(items, tmp_path):
+    (tmp_path / "ltbv1-378").mkdir()
+    with pytest.raises(ValueError, match="holds excluded tasks"):
+        adapter.generate(tmp_path, split="sanity", data_path=_data_path())
+    adapter.generate(tmp_path, split="sanity", data_path=_data_path(), overwrite=True)
+    assert len(list(tmp_path.iterdir())) == adapter.SANITY_SIZE and not (tmp_path / "ltbv1-378").exists()
 
 
 # --- generated task ----------------------------------------------------------

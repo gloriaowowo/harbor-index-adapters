@@ -1,6 +1,6 @@
 """Generate Harbor tasks for the Last Translation Benchmark (LTBv1-eval).
 
-One task per LTBv1-eval item. The agent sees upstream's own translation prompt
+One task per LTBv1-eval item, except the four in EXCLUDED_IDS. The agent sees upstream's own translation prompt
 for the item and writes its translation to /app/output/translation.txt. The
 verifier (separate container) asks an LLM judge each of the item's
 verification rules with upstream's verification prompt; the reward is 1 when
@@ -32,12 +32,14 @@ TASK_PREFIX = "ltbv1"
 OUTPUT_PATH = "/app/output/translation.txt"
 ANSWER_HEADING = "## Where to write the answer"
 SPLITS = ("full", "parity", "sanity")
+# The judge (gemini-3.1-pro-preview) fails the human reference of these items in most of five repeats
+# (README, "Excluded items"), so their verdicts cannot be relied on. No split has them.
+EXCLUDED_IDS = frozenset({378, 3999, 4220, 4465})
 SAMPLE_SEED = 20261127
-PARITY_SIZE = 70
+PARITY_SIZE = 70  # as drawn from all 911 items; the split is the draw without EXCLUDED_IDS (69)
 SANITY_SIZE = 6
 # Per-request timeout of a judge call (Harbor's verifier and the original-side runner).
-# A judge call sends about 130 tokens and gets a short reply; in the parity runs
-# all rules of an item were judged within 50 s. A call that times out is an outage and is retried.
+# A judge call sends about 130 tokens and gets a short reply. A call that times out is an outage and is retried.
 REQUEST_TIMEOUT_SEC = 120
 JUDGE_ATTEMPTS = 6  # tests/judge.py MAX_ATTEMPTS (unit-tested)
 
@@ -137,16 +139,17 @@ def stratified_sample(items: list[Item], size: int, seed: int = SAMPLE_SEED) -> 
 
 
 def select(items: list[Item], split: str) -> list[Item]:
+    items = [it for it in items if it.id not in EXCLUDED_IDS]
     if split == "full":
         return items
     if split in ID_LISTS:
         # The id list file is the split: the original-side runner reads the same file.
-        # (stratified_sample is how the lists were drawn; a unit test keeps them equal.)
+        # (stratified_sample over all eval items is how the lists were drawn, EXCLUDED_IDS then left out; a unit test checks it.)
         by_id = {it.id: it for it in items}
         ids = read_id_list(ID_LISTS[split])
         missing = [i for i in ids if i not in by_id]
         if missing:
-            raise ValueError(f"{ID_LISTS[split]}: not LTBv1-eval items: {missing}")
+            raise ValueError(f"{ID_LISTS[split]}: not items of the full split: {missing}")
         return [by_id[i] for i in ids]
     raise ValueError(f"unknown split {split!r}; choose from {SPLITS}")
 
@@ -213,10 +216,14 @@ def generate(
     task_ids: list[str] | None = None,
     overwrite: bool = False,
 ) -> list[Path]:
-    """Write the split's tasks; task_ids ("ltbv1-337" or "337") narrows it; existing folders are kept unless overwrite."""
+    """Write the split's tasks; task_ids ("ltbv1-337" or "337") narrows it; existing folders are kept unless
+    overwrite, which also removes excluded tasks that an earlier version wrote."""
     items = select(eval_items(load_data(data_path)), split)
     if task_ids:
         wanted = {t if t.startswith(f"{TASK_PREFIX}-") else f"{TASK_PREFIX}-{t}" for t in task_ids}
+        excluded = sorted(wanted & {f"{TASK_PREFIX}-{i}" for i in EXCLUDED_IDS})
+        if excluded:
+            raise ValueError(f"excluded from this adapter (README, Excluded items): {excluded}")
         unknown = wanted - {it.task_id for it in items}
         if unknown:
             raise ValueError(f"not in the {split} split: {sorted(unknown)}")
@@ -224,6 +231,11 @@ def generate(
     if limit is not None:
         items = items[:limit]
     out_dir.mkdir(parents=True, exist_ok=True)
+    stale = [d for i in sorted(EXCLUDED_IDS) if (d := out_dir / f"{TASK_PREFIX}-{i}").exists()]
+    if stale and not overwrite:
+        raise ValueError(f"{out_dir} holds excluded tasks ({', '.join(d.name for d in stale)}); use overwrite or a new folder")
+    for d in stale:
+        shutil.rmtree(d)
     return [write_task(it, out_dir, overwrite=overwrite) for it in items]
 
 

@@ -19,10 +19,10 @@
     "harbor_adapter": [
       {
         "split": "LTBv1-eval",
-        "adapted_benchmark_size": 911,
-        "parity_benchmark_size": 70,
-        "parity_sampling_rate": 0.0768,
-        "registry_benchmark_size": 911,
+        "adapted_benchmark_size": 907,
+        "parity_benchmark_size": 69,
+        "parity_sampling_rate": 0.0761,
+        "registry_benchmark_size": 907,
         "added_agents": [
           "None"
         ],
@@ -32,8 +32,8 @@
         "parity_unmatching_agents": [
           "None"
         ],
-        "parity_costs": "$8",
-        "notes": "All 911 LTBv1-eval items are adapted. Parity: Codex CLI 0.171.0 with openai/deepseek-v4.1-flash (reasoning effort high) on both sides, judge google/gemini-3.8-flash on OpenRouter, 70 items (one from each of 70 language pairs), 3 runs per side; upstream has no agent, so the original side is a fork of upstream (https://github.com/gloriaowowo/last-translation-benchmark/tree/c90784bbd283d73901aceefadffc2ce3ecdf19b3, branch harbor-parity; upstream code unchanged) whose agents/ runner runs Codex and scores with upstream's verification prompt and parser. Pass rate: original 13.33 ± 1.26, Harbor 12.38 ± 1.26; the run ranges overlap. The agent reaches a single-model relay with a run token, and the judge has its own key (harbor-framework/harbor#4838). During the runs the provider changed the served model snapshot and capped output at 8,192 tokens, and three interruptions were resumed; details and sensitivity checks are in the README. Oracle: 890 of 911; the judge fails one rule of the human reference on 21 items (listed in the README). registry_benchmark_size is the 911 tasks the dataset PR registers (requested ID last-translation-benchmark/ltbv1, tag v1.0; the 70 parity tasks under tag parity). parity_costs: about $8 at list prices (provider price unknown), details in the README. The references are public, so the agent phase has no network; Harbor allows the model endpoint for an installed agent."
+        "parity_costs": "$20",
+        "notes": "907 of the 911 LTBv1-eval items are adapted. Items 378, 3999, 4220 and 4465 are not adapted: the judge fails their human reference in most of five repeats (rules and counts in the README, Excluded items). Parity: Codex CLI 0.171.0 with openai/deepseek-v4.1-flash (reasoning effort high) on both sides, judge gemini-3.1-pro-preview at https://app.ppapi.ai/v1 (one of upstream's six reference verifiers, the one whose verdicts upstream releases; upstream's leaderboard scorer is gemini-3.8-flash; the stored answers were judged with it on 2026-12-27), 69 items (one from each of 69 language pairs), 3 runs per side; upstream has no agent, so the original side is a fork of upstream (https://github.com/gloriaowowo/last-translation-benchmark/tree/c90784bbd283d73901aceefadffc2ce3ecdf19b3, branch harbor-parity; upstream code unchanged) whose agents/ runner runs Codex and scores with upstream's verification prompt and parser. Pass rate: original 13.04 ± 1.45, Harbor 12.56 ± 2.11; the run ranges overlap. As first judged with google/gemini-3.8-flash on 70 items: 13.33 ± 1.26 and 12.38 ± 1.26, also overlapping. The agent reaches a single-model relay with a run token, and never holds a provider key (harbor-framework/harbor#4838). During the runs the provider changed the served model snapshot and capped output at 8,192 tokens, and three interruptions were resumed; details and sensitivity checks are in the README. Oracle (2026-12-27): 906 of 907; the judge failed the one rule of item 673's reference, which it passes in 4 of 5 repeats. registry_benchmark_size is the 907 tasks the dataset PR registers (requested ID last-translation-benchmark/ltbv1, tag v1.0; the 69 parity tasks under tag parity). parity_costs: about $20, of which about $12 for the judging with gemini-3.1-pro-preview; details in the README. The references are public, so the agent phase has no network; Harbor allows the model endpoint for an installed agent."
       }
     ]
   }

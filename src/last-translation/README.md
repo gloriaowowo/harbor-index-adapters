@@ -153,8 +153,8 @@ judge. On 2026-12-27 the stored answers of both sides were judged again with
 `gemini-3.1-pro-preview`, and item 378 left the comparison because its human
 reference fails that judge in 4 of 5 repeats ([Excluded items](#excluded-items)).
 Its attempts fail on both sides in every run under both judges, so leaving it
-out changes no run's number of passes, only the denominator. The results above are from the second judging. All
-three views agree:
+out changes no run's number of passes, only the denominator. The results above
+are from the second judging. All three views agree:
 
 | Judge | Items | Original | Harbor | Run ranges overlap |
 |---|---|---|---|---|
@@ -162,8 +162,9 @@ three views agree:
 | `gemini-3.1-pro-preview` | 70 | 12.86 ± 1.43 | 12.38 ± 2.08 | yes |
 | **`gemini-3.1-pro-preview`** | **69** | **13.04 ± 1.45** | **12.56 ± 2.11** | **yes** |
 
-The two judges give the same verdict on 355 of the 358 attempts that have an
-answer; the other 62 are empty and fail without a judge call. In the second
+The two judges give the same verdict on 349 of the 352 attempts on the 69
+items that have an answer (355 of 358 on the 70); the other 62 are empty and
+fail without a judge call. In the second
 judging the API reported `gemini-3.1-pro-preview` for all 642 judge requests on
 the 69 items (original 329, Harbor 313) and rejected none.
 
@@ -216,8 +217,10 @@ Of the six, upstream releases the verdicts of Gemini 3.1 Pro with the data
 (`scripts/41-score_leaderboard.py`). The first oracle run here used the
 leaderboard judge and failed 21 of the 911 human references (2026-12-13).
 The judge was changed after that run, to the model whose verdicts on the
-references are public; the change was put to the reviewers on the adapter PR
-on 2026-12-25, before the second judging. Pass rates under this judge are not
+references are public. A full run of the 911 references with it came first
+(2026-12-20 and 12-24, 907 pass; [Excluded items](#excluded-items)); then the
+change was put to the reviewers on the adapter PR on 2026-12-25, before the
+second judging. Pass rates under this judge are not
 on the same scale as upstream's leaderboard numbers.
 
 ### Agent endpoint: a single-model relay
@@ -439,7 +442,10 @@ uv run --extra parity python parity/collect_parity.py --ids parity/parity_ids.tx
 
 `collect_parity.py` reads a regrade job together with its source job and checks
 that both hold the same answer and rules; per item it takes the new verdicts of
-the source job's first counted attempt. It re-checks every judge verdict with upstream's parser,
+the source job's first counted attempt. An original-side `-pro` folder is read
+as a plain run folder: its answers, attempts and rules are those of the first
+judging (all 210 cases compared), with new verdicts. The collector re-checks
+every judge verdict with upstream's parser,
 checks that all runs share one Codex version, model, judge, judge endpoint,
 upstream commit (this adapter's) and, on the original side, data revision, that
 every score file is for its own item, that the judge API named one model and rejected no request

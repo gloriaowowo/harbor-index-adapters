@@ -177,6 +177,16 @@ def test_overwrite_removes_excluded_tasks_of_an_earlier_version(items, tmp_path)
     assert len(list(tmp_path.iterdir())) == adapter.SANITY_SIZE and not (tmp_path / "ltbv1-378").exists()
 
 
+def test_the_adapter_class_writes_the_same_tasks_as_generate(items, tmp_path):
+    by_class = adapter.LastTranslationAdapter(tmp_path / "a", split="sanity", data_path=_data_path()).run()
+    by_function = adapter.generate(tmp_path / "b", split="sanity", data_path=_data_path())
+    assert [p.name for p in by_class] == [p.name for p in by_function] and len(by_class) == adapter.SANITY_SIZE
+    for a, b in zip(by_class, by_function):
+        files = sorted(f.relative_to(a) for f in a.rglob("*") if f.is_file())
+        assert files == sorted(f.relative_to(b) for f in b.rglob("*") if f.is_file())
+        assert all((a / f).read_bytes() == (b / f).read_bytes() for f in files)
+
+
 # --- generated task ----------------------------------------------------------
 
 ITEM = Item(id=42, source_text='Er sagte: "Hallo".', source_lang="German", target_lang="Czech",

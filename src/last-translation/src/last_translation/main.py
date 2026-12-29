@@ -6,7 +6,7 @@ import argparse
 import logging
 from pathlib import Path
 
-from .adapter import SPLITS, check_task_ids, generate
+from .adapter import SPLITS, LastTranslationAdapter, check_task_ids
 
 log = logging.getLogger("last_translation")
 # <repo>/datasets/last-translation when run from a checkout of the adapters repository
@@ -25,8 +25,8 @@ def main() -> None:
     ap.add_argument("--overwrite", action="store_true", help="Regenerate task folders that already exist and remove excluded ones")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    paths = generate(args.output_dir, split=args.split, data_path=args.data_path, limit=args.limit,
-                     task_ids=args.task_ids, overwrite=args.overwrite)
+    paths = LastTranslationAdapter(args.output_dir, split=args.split, data_path=args.data_path, limit=args.limit,
+                                   task_ids=args.task_ids, overwrite=args.overwrite).run()
     check_task_ids(paths)
     log.info("Generated %d task(s) under %s", len(paths), args.output_dir.resolve())
 

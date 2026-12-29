@@ -1,7 +1,7 @@
 """Generate Harbor tasks for the Last Translation Benchmark (LTBv1-eval).
 
-One task per LTBv1-eval item, except the four in EXCLUDED_IDS. The agent sees upstream's own translation prompt
-for the item and writes its translation to /app/output/translation.txt. The
+One task per LTBv1-eval item, except the four in EXCLUDED_IDS. The agent sees
+upstream's own translation prompt for the item and writes its translation to /app/output/translation.txt. The
 verifier (separate container) asks an LLM judge each of the item's
 verification rules with upstream's verification prompt; the reward is 1 when
 every rule passes, as in upstream's leaderboard scorer.
@@ -237,6 +237,30 @@ def generate(
     for d in stale:
         shutil.rmtree(d)
     return [write_task(it, out_dir, overwrite=overwrite) for it in items]
+
+
+class LastTranslationAdapter:
+    """The adapter under the repository's naming: run() writes the tasks under self.output_dir."""
+
+    def __init__(
+        self,
+        output_dir: Path,
+        split: str = "full",
+        data_path: Path | None = None,
+        limit: int | None = None,
+        task_ids: list[str] | None = None,
+        overwrite: bool = False,
+    ) -> None:
+        self.output_dir = Path(output_dir)
+        self.split = split
+        self.data_path = data_path
+        self.limit = limit
+        self.task_ids = task_ids
+        self.overwrite = overwrite
+
+    def run(self) -> list[Path]:
+        return generate(self.output_dir, split=self.split, data_path=self.data_path, limit=self.limit,
+                        task_ids=self.task_ids, overwrite=self.overwrite)
 
 
 def read_id_list(path: Path) -> list[int]:

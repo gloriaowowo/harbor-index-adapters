@@ -21,8 +21,9 @@ verdicts from the regraded one, and both must hold the same answer file, the one
 the first judging recorded; an attempt that did not count before the regrade
 does not count after it. Per item, the new verdicts of the source job's first
 counted attempt are the ones that count, and one scored regrade of it is taken:
-a second one, or a regrade on other rules, is refused. The source job must be at the path the regrade recorded or, in a
-copy of the run folders, next to the regrade job.
+a second one, or a regrade on other rules, is refused. The source job must be
+at the path the regrade recorded or, in a copy of the run folders, next to the
+regrade job.
 
 Metric (upstream scripts/41-score_leaderboard.py): pass rate (%), the share of
 the id list's items whose every verification rule passed.
@@ -176,7 +177,8 @@ def _item_of_case(case_id: str) -> int:
 def _new_run(name: str, folders: list[Path]) -> dict:
     return {"name": name, "folders": [str(f.resolve()) for f in folders], "scored": {}, "rules": {},
             "no_answer": [], "not_counted": [], "extra": set(), "identities": set(), "judge_served": set(),
-            "judge_requests": 0, "judge_rejected": {}, "judge_rejection_kinds": {}, "no_served_model": [], "checksums": {}, "trial_ids": [], "problems": [], "notes": []}
+            "judge_requests": 0, "judge_rejected": {}, "judge_rejection_kinds": {}, "no_served_model": [],
+            "checksums": {}, "trial_ids": [], "problems": [], "notes": []}
 
 
 def _add_identity(run: dict, identity: dict) -> None:
@@ -405,8 +407,9 @@ def harbor_run(job_dirs: list[Path], ids: list[int]) -> dict:
     run["folders"] += {str(source.resolve()) for source in sources.values()}
     for d, source in sources.items():
         run["notes"].append(f"{d.name}: the stored answers of {source.name}, judged again (harbor jobs regrade)")
-    # A regrade does not choose the attempt: per item, the first counted attempt of the source job(s) is the
-    # one whose new verdicts count, whatever the order or the content of the regrade folders.
+    # A regrade does not choose the attempt: per item, the first counted attempt of its source job is the one
+    # whose new verdicts count, whatever the order or the content of that job's regrade folders. Across source
+    # jobs the order given counts, as for plain jobs: the run's own job first.
     first_counted: dict[int, str | None] = {}
     for source in dict.fromkeys(sources.values()):
         attempts = [_scored_trial(q.parent, _json(q), manifest_dir=q.parent) for q in sorted(source.glob("*/result.json"))]

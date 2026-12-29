@@ -39,6 +39,18 @@ Which attempts count (the same rule on both sides):
   network failure that Harbor's error patterns name, collecting the answer
   folder, a judge that could not be reached) leaves the attempt without a
   score. The item is run again and its first counted attempt is used.
+- The Codex transcript (agent/codex.txt) of each attempt that would count is
+  read. The attempt is left without a score, like the failures above, when a
+  turn failed and no later turn completed, unless the failure is Codex's
+  message for an output limit, an exhausted context or a refusal, or Harbor's
+  patterns name it as one of those (a provider, relay or network failure ends
+  a turn the same way); when the transcript has no turn end and the attempt
+  did not reach the time limit; or when a Codex attempt has no transcript or
+  no session id. The report counts the endings per run. Such an item runs
+  again: on the Harbor side a later job of the same run takes the trial's
+  place; on the fork side, move the case folder out of the run folder and
+  start the run again (a folder left inside it keeps its record in
+  results.json).
 
 Every counted item is re-checked: each rule verdict must be upstream's
 ``parse_verdict`` of the judge's reply, an empty translation must fail every
@@ -50,7 +62,8 @@ least 2), every run scored every item of the id list, all runs share one Codex
 version, model, reasoning effort, judge model, judge API base, upstream commit,
 data revision and sandbox type, the agent reached only the model endpoint on
 both sides (fork runs record ``"network": "model-host-only"``; Harbor jobs must
-not add hosts), no run changed the agent's time limit, every item was judged on
+not add hosts), no Harbor job changed the agent's time limit (the fork's is
+fixed in its code), no Codex session is counted twice, every item was judged on
 the same rules everywhere, Harbor ran each item on one set of task files, the
 upstream commit is this adapter's, the judge API named one model for every
 answered request, the judge endpoint rejected no request (HTTP 400/422; such a
@@ -58,8 +71,9 @@ request is a failed rule upstream, but it can also be a judge configuration
 failure, so it must be looked at and then accepted with
 ``--accept-judge-rejections``, which also writes the rejected and total
 request counts per run into the metrics block; a run with every request
-rejected is never accepted), and no folder is given twice. The metrics block (``--json``) is
-written only then.
+rejected is never accepted), and no folder is given twice. The metrics block
+(``--json``) is written only then. The data revision is recorded by fork runs;
+for Harbor jobs it is this adapter's pinned revision.
 
 Prints the pass rate per run, mean ± sample SEM per side
 (SEM = sqrt(sum((x - mean)^2) / (n (n - 1)))), whether the two sides' run
@@ -101,6 +115,18 @@ IDENTITY = ("agent", "version", "model", "reasoning_effort", "judge_model", "jud
 # What the judge stores about a rejected request (tests/judge.py rejection_error).
 REJECTION_FIELDS = ("type", "code", "param", "message", "error_type", "provider_code", "provider_name", "raw")
 METRIC = "Pass rate (%)"
+# The agent's own record of a counted attempt (Codex `exec --json` events), on both sides.
+TRANSCRIPT = Path("agent") / "codex.txt"
+# How Codex words a failed turn that is the agent's own result: the message starts with one of these.
+AGENT_TURN_FAILURES = (
+    ("Incomplete response returned, reason: max_output_tokens", "output limit"),
+    ("Incomplete response returned, reason: content_filter", "refusal"),
+    ("Codex ran out of room in the model's context window", "context limit"),
+)
+ENDINGS = ("finished", "output limit", "context limit", "refusal", "unfinished", "failed", "no transcript")
+TIME_LIMIT = "AgentTimeoutError"
+# Failures Harbor's error patterns name as the agent's own: a turn that failed with one of them is a result.
+NAMED_AGENT_FAILURES = frozenset({"ContextWindowExceededError", "OutputTokenExceededError", "AgentSafetyRefusalError"})
 BENCHMARK = "Last Translation Benchmark (LTBv1-eval)"
 
 
@@ -120,6 +146,66 @@ def read_answer(path: Path) -> tuple[bool, str]:
     if not path.is_file():
         return False, ""
     return True, path.read_bytes().decode("utf-8", errors="replace").rstrip("\n")
+
+
+def agent_ending(transcript: Path) -> tuple[str, str | None]:
+    """How a Codex transcript ends, by its turn events, and its (first) session id.
+
+    "finished": the last turn completed. "output limit", "context limit",
+    "refusal": it failed with Codex's message for one of these
+    (AGENT_TURN_FAILURES). "failed": a turn failed with any other message and no
+    later turn completed; a provider, relay or network failure ends a turn this
+    way. "unfinished": a turn started and has no end
+    (the time limit, or a stop), or there is no turn event. "no transcript": no
+    such file, or no event in it.
+    """
+    if not transcript.is_file():
+        return "no transcript", None
+    session, state, events = None, None, 0
+    for line in transcript.read_bytes().decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            continue
+        events += 1
+        kind = event["type"]
+        if kind == "thread.started" and session is None:
+            session = event.get("thread_id")
+        elif kind == "turn.completed":
+            state = "finished"
+        elif kind == "turn.failed":
+            error = event.get("error")
+            message = error.get("message") if isinstance(error, dict) else None
+            state = next((name for text, name in AGENT_TURN_FAILURES
+                          if isinstance(message, str) and message.startswith(text)), "failed")
+        elif kind == "turn.started" and state != "failed":
+            state = "unfinished"
+    if not events:
+        return "no transcript", None
+    return state or "unfinished", session
+
+
+def ending_objection(ending: str, failure: str | None, agent: str | None, session: str | None) -> str | None:
+    """Why an attempt with this transcript ending is no result of the agent; None when it is one.
+
+    ``failure`` is the failure name the runner recorded for the attempt (Harbor's
+    exception type; the fork records the same names), None for a normal end.
+    """
+    if ending == "failed" and failure not in NAMED_AGENT_FAILURES:
+        return ("the agent's last turn failed with another message than an output limit, context limit or "
+                "refusal (a provider, relay or network failure ends a turn this way)")
+    if ending == "unfinished" and failure != TIME_LIMIT:
+        return "the agent's transcript has no turn end and the attempt did not reach the time limit"
+    if ending == "no transcript" and agent == "codex":
+        return "no Codex transcript (agent/codex.txt)"
+    if agent == "codex" and not session:
+        return "the Codex transcript names no session"
+    return None
 
 
 def check_rules(where: str, translation: str, rules, passed: bool) -> tuple[str, ...]:
@@ -162,6 +248,11 @@ def _count_judge_requests(run: dict, item: int, judged: list) -> None:
             run["judge_rejection_kinds"][kind] = run["judge_rejection_kinds"].get(kind, 0) + 1
     if any(r["rejected_status"] is None and not r.get("served_model") for r in judged):
         run["no_served_model"].append(item)
+    # an answered request whose reply is empty or upstream's stand-in for a degenerate one: a failed rule upstream
+    unusable = sum(r["rejected_status"] is None and str(r.get("reply") or "").strip().strip('"') in ("", REJECTED_REPLY)
+                   for r in judged)
+    if unusable:
+        run["judge_no_verdict"][item] = unusable
 
 
 def _judge_identity(report: dict) -> dict:
@@ -178,7 +269,8 @@ def _new_run(name: str, folders: list[Path]) -> dict:
     return {"name": name, "folders": [str(f.resolve()) for f in folders], "scored": {}, "rules": {},
             "no_answer": [], "not_counted": [], "extra": set(), "identities": set(), "judge_served": set(),
             "judge_requests": 0, "judge_rejected": {}, "judge_rejection_kinds": {}, "no_served_model": [],
-            "checksums": {}, "trial_ids": [], "problems": [], "notes": []}
+            "checksums": {}, "trial_ids": [], "problems": [], "notes": [], "endings": {}, "sessions": [],
+            "judge_no_verdict": {}}
 
 
 def _add_identity(run: dict, identity: dict) -> None:
@@ -208,9 +300,14 @@ def original_run(run_dir: Path, ids: list[int]) -> dict:
         if not record.get("scored"):
             run["not_counted"].append(f"{item}: {record.get('outcome')} ({record.get('failure') or 'no name'})")
             continue
+        case_dir = run_dir / record["case_id"]
+        ending, session = agent_ending(case_dir / TRANSCRIPT)
+        objection = ending_objection(ending, record.get("failure"), config.get("agent"), session)
+        if objection:
+            run["not_counted"].append(f"{item}: {objection}")
+            continue
         if item in run["scored"]:
             raise DataError(f"{run_dir}: two counted attempts for item {item}")
-        case_dir = run_dir / record["case_id"]
         saved = _json(case_dir / "record.json")
         if not saved.get("scored") or saved.get("attempt") != record.get("attempt"):
             raise DataError(f"{case_dir}: record.json is not the counted attempt listed in results.json")
@@ -230,6 +327,9 @@ def original_run(run_dir: Path, ids: list[int]) -> dict:
         _add_identity(run, {**base, **_judge_identity(report)})
         run["judge_served"].update(r["served_model"] for r in report["rules"] if r.get("served_model"))
         _count_judge_requests(run, item, report["rules"] if text != "" else [])
+        run["endings"][item] = ending
+        if session:
+            run["sessions"].append(session)
     _add_identity(run, base)  # what run_config.json records must match every score.json
     return run
 
@@ -270,7 +370,8 @@ def harbor_trial(trial_dir: Path) -> dict:
     return _scored_trial(trial_dir, result, manifest_dir=trial_dir)
 
 
-def _scored_trial(trial_dir: Path, result: dict, manifest_dir: Path) -> dict:
+def _scored_trial(trial_dir: Path, result: dict, manifest_dir: Path, agent_result: dict | None = None) -> dict:
+    """``manifest_dir`` is the folder of the agent's own trial and ``agent_result`` its result (a regrade's source)."""
     name = result.get("task_name") or ""
     if "__" not in name or not name.rsplit("__", 1)[1].isdigit():
         raise DataError(f"{trial_dir}/result.json: task_name {name!r} is not an LTB task")
@@ -299,6 +400,11 @@ def _scored_trial(trial_dir: Path, result: dict, manifest_dir: Path) -> dict:
             return not_counted("a step before the agent's launch failed")
     if result.get("agent_execution") is None:
         return not_counted("the agent did not run")
+    ending, session = agent_ending(manifest_dir / TRANSCRIPT)
+    failure = ((agent_result or result).get("exception_info") or {}).get("exception_type")
+    objection = ending_objection(ending, failure, info.get("name"), session)
+    if objection:
+        return not_counted(objection)
     try:
         manifest = _json(manifest_dir / "artifacts" / "manifest.json")
         collected = any(e.get("source") == ANSWER_DIR and e.get("status") == "ok" for e in manifest)
@@ -328,6 +434,8 @@ def _scored_trial(trial_dir: Path, result: dict, manifest_dir: Path) -> dict:
         "judge": _judge_identity(report),
         "judge_served": {r["served_model"] for r in report["rules"] if r.get("served_model")},
         "judge_rules": report["rules"] if text != "" else [],
+        "ending": ending,
+        "session": session,
     }
     return trial
 
@@ -350,7 +458,7 @@ def _regraded_trial(trial_dir: Path, result: dict, source_dir: Path) -> dict:
     first = _scored_trial(source_dir, source, manifest_dir=source_dir)
     merged = {**result, "exception_info": None, "agent_execution": source.get("agent_execution"),
               "started_at": source.get("started_at"), "id": source.get("id")}
-    trial = _scored_trial(trial_dir, merged, manifest_dir=source_dir)
+    trial = _scored_trial(trial_dir, merged, manifest_dir=source_dir, agent_result=source)
     trial["regraded"] = True
     if trial["checksum"] != first["checksum"]:  # every run must have the same pair
         trial["checksum"] = (f"{first['checksum']} judged again on {trial['checksum']}"
@@ -461,6 +569,9 @@ def harbor_run(job_dirs: list[Path], ids: list[int]) -> dict:
             run["no_answer"].append(item)
         run["judge_served"] |= score["judge_served"]
         _count_judge_requests(run, item, score["judge_rules"])
+        run["endings"][item] = score["ending"]
+        if score["session"]:
+            run["sessions"].append(score["session"])
         _add_identity(run, {**t["agent"], **score["judge"], "reasoning_effort": setting["reasoning_effort"],
                             "data_revision": HF_REVISION, "environment": setting["environment"]})
     for item in sorted(later - set(run["scored"])):
@@ -607,6 +718,14 @@ def compare(ids: list[int], sides: dict[str, list[dict]],
                     lines.append("         a rejected request can be a judge configuration failure: the run is not "
                                  "accepted. After checking these items, --accept-judge-rejections counts them "
                                  "as upstream does")
+            if run["judge_no_verdict"]:
+                lines.append(f"         the judge gave no usable reply to {sum(run['judge_no_verdict'].values())} "
+                             f"requests (failed rules, as upstream scores them): items "
+                             f"{', '.join(map(str, sorted(run['judge_no_verdict'])))}")
+            endings = [run["endings"].get(i) for i in ids if i in run["scored"]]
+            if endings:
+                lines.append("         agent endings: " + ", ".join(f"{e} {endings.count(e)}" for e in ENDINGS
+                                                                    if endings.count(e)))
             if run["no_served_model"]:
                 complete = False
                 lines.append(f"         the judge API named no model for items: "
@@ -620,6 +739,10 @@ def compare(ids: list[int], sides: dict[str, list[dict]],
     if len(set(trial_ids)) != len(trial_ids):
         complete = False
         lines.append("Two Harbor runs hold the same agent trials (copies, or two regrades of one job)")
+    sessions = [s for r in all_runs for s in r["sessions"]]
+    if len(set(sessions)) != len(sessions):
+        complete = False
+        lines.append("Two counted attempts hold the same Codex session (a copied run folder)")
     identities = set().union(*(r["identities"] for r in all_runs)) if all_runs else set()
     if len(identities) > 1:
         complete = False

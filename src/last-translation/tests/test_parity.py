@@ -38,6 +38,25 @@ def _report(item: int, translation: str, replies: list, judge_model: str = JUDGE
             "rules_passed": sum(r["pass"] for r in rules), "rules_total": len(rules)}
 
 
+# ------------------------------------------------ Codex transcripts (agent/codex.txt)
+STARTED = {"type": "turn.started"}
+WORKING = {"type": "item.started", "item": {"type": "command_execution"}}
+DONE = {"type": "turn.completed", "usage": {}}
+LIMIT = {"type": "turn.failed", "error": {"message": "Incomplete response returned, reason: max_output_tokens"}}
+RELAY = {"type": "turn.failed", "error": {"message": "stream disconnected before completion: error sending request"}}
+OTHER = {"type": "turn.failed", "error": {"message": "the agent's own failure, as the runner names it"}}
+# What Codex leaves behind for each way an attempt ends.
+ENDS = {None: (STARTED, WORKING, DONE), "AgentTimeoutError": (STARTED, WORKING),
+        "NonZeroAgentExitCodeError": (STARTED, WORKING, LIMIT)}
+
+
+def _transcript(folder: Path, session: str | None, *events: dict) -> None:
+    (folder / "agent").mkdir(parents=True, exist_ok=True)
+    started = [{"type": "thread.started", "thread_id": session}] if session else []
+    lines = ["Reading prompt from stdin...", *(json.dumps(e) for e in (*started, *events))]
+    (folder / "agent" / "codex.txt").write_text("\n".join(lines) + "\n")
+
+
 # ---------------------------------------------------------------- fork runs
 def _fork(run: Path, rows: list[tuple], network: str = "model-host-only", **config) -> Path:
     """rows: (item, outcome, answer or None, judge replies); outcome 'api_failure' etc. is unscored."""
@@ -48,7 +67,9 @@ def _fork(run: Path, rows: list[tuple], network: str = "model-host-only", **conf
         scored = outcome in ("ok", "timeout", "agent_error")
         attempt = 1 + sum(r["case_id"] == case_id for r in records)
         record = {"case_id": case_id, "item_id": item, "attempt": attempt, "outcome": outcome, "scored": scored,
-                  "failure": None if outcome == "ok" else "Something", "answer_found": answer is not None,
+                  "failure": {"ok": None, "timeout": "AgentTimeoutError",
+                              "agent_error": "NonZeroAgentExitCodeError"}.get(outcome, "Something"),
+                  "answer_found": answer is not None,
                   "pass": None}
         case_dir = run / case_id
         if case_dir.exists():
@@ -63,6 +84,7 @@ def _fork(run: Path, rows: list[tuple], network: str = "model-host-only", **conf
             (case_dir / "score.json").write_text(json.dumps(report))
             if answer is not None:
                 (case_dir / "translation.txt").write_text(answer)
+            _transcript(case_dir, f"{case_dir}-{attempt}", *ENDS[record["failure"]])
         (case_dir / "record.json").write_text(json.dumps(record))
         records.append(record)
     run_config = {"agent": "codex", "version": "0.171.0", "model": "deepseek-v4.1-flash",
@@ -88,6 +110,8 @@ def _trial(job: Path, item: int, n: int, answer: str | None, replies: list, exce
            score: bool = True) -> Path:
     trial = job / f"ltbv1-{item}__{n}"
     (trial / "verifier").mkdir(parents=True)
+    if ran:
+        _transcript(trial, str(trial), *ENDS.get(exception, (STARTED, WORKING, OTHER)))
     (trial / "artifacts" / "app" / "output").mkdir(parents=True)
     (trial / "artifacts" / "manifest.json").write_text(json.dumps(
         [{"source": "/logs/artifacts", "status": "ok"}, {"source": "/app/output", "status": collected}]))
@@ -759,6 +783,131 @@ def test_the_report_says_that_a_run_was_judged_again(tmp_path, ids):
     assert done.stdout.count("judged again (harbor jobs regrade)") == 2
     assert "judged again on other task files than the agents ran on" in done.stdout
     assert "judged again" not in _cli(tmp_path, ids, original, harbor).stdout
+
+
+# ------------------------------------------------------- the agent's transcript
+@pytest.mark.parametrize("events, ending", [
+    ((STARTED, WORKING, DONE), "finished"),
+    ((DONE, WORKING), "finished"),  # an item event after the turn's end starts no turn
+    ((STARTED, WORKING, LIMIT), "output limit"),
+    ((STARTED, WORKING, RELAY), "failed"),
+    ((STARTED, RELAY, STARTED, WORKING), "failed"),  # a later event does not hide the failed turn
+    ((STARTED, RELAY, {"type": "item.completed", "item": {"type": "agent_message"}}), "failed"),
+    ((STARTED, {"type": "turn.failed", "error": {"message": "Codex ran out of room in the model's context window. "
+                                                            "Start a new thread or clear earlier history."}}),
+     "context limit"),
+    ((STARTED, {"type": "turn.failed", "error": {"message": "Incomplete response returned, reason: content_filter"}}),
+     "refusal"),
+    ((STARTED, {"type": "turn.failed", "error": {"message": "relay: upstream said 'Incomplete response returned, "
+                                                            "reason: max_output_tokens'"}}), "failed"),
+    ((STARTED, RELAY, STARTED, DONE), "finished"),
+    ((STARTED, {"type": "turn.failed", "error": {"message": "400 Invalid value for max_output_tokens"}}), "failed"),
+    ((STARTED, WORKING, {"type": "error", "message": "Reconnecting... 1/5"}), "unfinished"),
+    ((STARTED, {"type": "error", "message": LIMIT["error"]["message"]}), "unfinished"),  # no turn end recorded
+    ((DONE, STARTED, WORKING), "unfinished"),
+    ((), "unfinished"),
+])
+def test_how_a_codex_transcript_ends(tmp_path, events, ending):
+    _transcript(tmp_path, "s1", *events)
+    assert cp.agent_ending(tmp_path / "agent" / "codex.txt") == (ending, "s1")
+
+
+def test_a_missing_or_eventless_transcript_is_no_transcript(tmp_path):
+    assert cp.agent_ending(tmp_path / "agent" / "codex.txt") == ("no transcript", None)
+    _transcript(tmp_path, None)
+    assert cp.agent_ending(tmp_path / "agent" / "codex.txt") == ("no transcript", None)
+    (tmp_path / "agent" / "codex.txt").write_text('{"type": "turn.failed", "error": {"message": "stream disc')  # cut off
+    assert cp.agent_ending(tmp_path / "agent" / "codex.txt") == ("no transcript", None)
+
+
+@pytest.mark.parametrize("ending, failure, agent, session, counts", [
+    ("finished", None, "codex", "s", True), ("output limit", "NonZeroAgentExitCodeError", "codex", "s", True),
+    ("context limit", "NonZeroAgentExitCodeError", "codex", "s", True),
+    ("refusal", "NonZeroAgentExitCodeError", "codex", "s", True),
+    ("unfinished", "AgentTimeoutError", "codex", "s", True),
+    ("unfinished", "NonZeroAgentExitCodeError", "codex", "s", False), ("unfinished", None, "codex", "s", False),
+    ("failed", "NonZeroAgentExitCodeError", "codex", "s", False), ("failed", None, "codex", "s", False),
+    ("failed", "ContextWindowExceededError", "codex", "s", True),
+    ("no transcript", None, "codex", None, False), ("no transcript", None, "oracle", None, True),
+    ("finished", None, "codex", None, False),  # a transcript without a session id cannot be told from a copy
+])
+def test_which_transcript_endings_are_a_result_of_the_agent(ending, failure, agent, session, counts):
+    assert (cp.ending_objection(ending, failure, agent, session) is None) is counts
+
+
+@pytest.mark.parametrize("side", ["original", "harbor"])
+def test_an_attempt_whose_turn_failed_on_the_provider_is_not_counted(tmp_path, ids, side):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False)), ((True, True), (True, True))])
+    case = originals[0] / "ltbv1-2" if side == "original" else Path(harbors[0]) / "ltbv1-2__1"
+    _transcript(case, "s1", STARTED, WORKING, LIMIT)  # the output limit is a result of the agent
+    done = _cli(tmp_path, ids, originals, harbors)
+    assert done.returncode == 0 and "agent endings: finished 1, output limit 1" in done.stdout
+    for events, why in (((STARTED, WORKING, RELAY), "the agent's last turn failed with another message"),
+                        ((STARTED, WORKING), "no turn end and the attempt did not reach the time limit")):
+        _transcript(case, "s1", *events)
+        done = _cli(tmp_path, ids, originals, harbors)
+        assert done.returncode == 1 and "INCOMPLETE" in done.stdout and "without a score: 2" in done.stdout
+        assert "attempt not counted: 2: " in done.stdout and why in done.stdout
+    (case / "agent" / "codex.txt").unlink()
+    done = _cli(tmp_path, ids, originals, harbors)
+    assert done.returncode == 1 and "attempt not counted: 2: no Codex transcript" in done.stdout
+
+
+def test_a_rerun_replaces_an_attempt_that_failed_on_the_provider(tmp_path):
+    job = _trial(tmp_path / "run1", 1, 1, "t1", FAIL, exception="NonZeroAgentExitCodeError")
+    _transcript(job / "ltbv1-1__1", "s1", STARTED, WORKING, RELAY)
+    assert cp.harbor_run([job], [1])["scored"] == {}
+    retry = _trial(tmp_path / "run1-retry", 1, 2, "t1", PASS, started="2026-12-13T06:00:00Z")
+    run = cp.harbor_run([job, retry], [1])
+    assert run["scored"] == {1: True} and run["endings"] == {1: "finished"} and run["problems"] == []
+
+
+def test_the_fork_side_leaves_an_attempt_that_failed_on_the_provider_unscored(tmp_path):
+    run_dir = _fork(tmp_path / "o", [(1, "agent_error", "t1", FAIL), (2, "timeout", "t2", PASS)])
+    run = cp.original_run(run_dir, [1, 2])
+    assert run["scored"] == {1: False, 2: True} and run["endings"] == {1: "output limit", 2: "unfinished"}
+    _transcript(run_dir / "ltbv1-1", "s1", STARTED, WORKING, RELAY)
+    run = cp.original_run(run_dir, [1, 2])
+    assert run["scored"] == {2: True} and "last turn failed" in run["not_counted"][0]
+
+
+def test_a_rerun_replaces_a_regraded_attempt_that_failed_on_the_provider(tmp_path):
+    job = _trial(tmp_path / "run1", 1, 1, "t1", FAIL, exception="NonZeroAgentExitCodeError")
+    _transcript(job / "ltbv1-1__1", "s1", STARTED, WORKING, RELAY)
+    retry = _trial(tmp_path / "run1-retry", 1, 2, "t1", FAIL, started="2026-12-13T06:00:00Z")
+    regrades = [_regrade(job, tmp_path / "run1-pro", {1: FAIL}), _regrade(retry, tmp_path / "run1-retry-pro", {1: PASS})]
+    run = cp.harbor_run(regrades, [1])
+    assert run["scored"] == {1: True} and run["endings"] == {1: "finished"}
+    assert run["sessions"] == [str(retry / "ltbv1-1__2")]  # the session of the counted attempt's source trial
+
+
+def test_a_regrade_reads_the_transcript_of_its_source_trial(tmp_path):
+    source = _trial(tmp_path / "run1", 1, 1, "t1", FAIL, exception="AgentTimeoutError")
+    run = cp.harbor_run([_regrade(source, tmp_path / "run1-pro", {1: PASS})], [1])
+    assert run["scored"] == {1: True} and run["endings"] == {1: "unfinished"}  # the source's time limit counts
+    _transcript(source / "ltbv1-1__1", "s1", STARTED, WORKING, RELAY)
+    run = cp.harbor_run([tmp_path / "run1-pro"], [1])
+    assert run["scored"] == {} and "last turn failed" in run["not_counted"][0]
+    (source / "ltbv1-1__1" / "agent" / "codex.txt").unlink()
+    _transcript(tmp_path / "run1-pro" / "ltbv1-1__1", "s1", STARTED, WORKING, DONE)  # the regrade's own folder is not read
+    run = cp.harbor_run([tmp_path / "run1-pro"], [1])
+    assert run["scored"] == {} and "no Codex transcript" in run["not_counted"][0]
+
+
+def test_cli_refuses_a_copied_original_run(tmp_path, ids):
+    originals, harbors = _sides(tmp_path, [((True, False), (True, False)), ((True, True), (True, True))])
+    assert _cli(tmp_path, ids, originals, harbors).returncode == 0
+    shutil.rmtree(originals[1])
+    shutil.copytree(originals[0], originals[1])  # another path, the same agent sessions
+    done = _cli(tmp_path, ids, originals, harbors)
+    assert done.returncode == 1 and "the same Codex session" in done.stdout
+
+
+def test_the_report_names_judge_replies_without_a_verdict(tmp_path):
+    run = cp.original_run(_fork(tmp_path / "o", [(1, "ok", "t1", ['"teapot"', "pass"]), (2, "ok", "t2", PASS)]), [1, 2])
+    assert run["judge_no_verdict"] == {1: 1} and run["scored"] == {1: False, 2: True}
+    _, lines, _ = cp.compare([1, 2], {"original": [run], "harbor": []})
+    assert any("the judge gave no usable reply to 1 requests" in line for line in lines)
 
 
 def test_id_lists():

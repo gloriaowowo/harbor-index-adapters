@@ -43,9 +43,10 @@ fail, or the whole reply when the last word is neither (`scripts/41-score_leader
   for each rule and reads the reply with upstream's parser. Reward 1 only when
   every rule passes. An empty translation fails every rule with no judge call.
 - **Separate verifier.** The judge runs in its own container
-  (`environment_mode = "separate"`); the agent's container has no network beyond
-  the agent's own model endpoint and never sees the rules, the reference or the
-  judge's key.
+  (`environment_mode = "separate"`); the agent's container gets no content from the
+  network beyond the agent's own model endpoint (public names resolve and a
+  connection opens, the TLS handshake fails) and never sees the rules, the
+  reference or the judge's key.
 - **Upstream's reply rules.** A degenerate reply becomes `"teapot"`, one with
   "our " 1,000 or more times becomes `teapot`, and a request the endpoint
   rejects as bad or unprocessable (HTTP 400/422) gets the reply `teapot`, as
@@ -154,13 +155,26 @@ judge. On 2026-12-27 the stored answers of both sides were judged again with
 reference fails that judge in 4 of 5 repeats ([Excluded items](#excluded-items)).
 Its attempts fail on both sides in every run under both judges, so leaving it
 out changes no run's number of passes, only the denominator. The results above
-are from the second judging. All three views agree:
+are from the second judging. The run ranges overlap in all four views:
 
-| Judge | Items | Original | Harbor | Run ranges overlap |
-|---|---|---|---|---|
-| `gemini-3.8-flash` | 70 | 13.33 ± 1.26 | 12.38 ± 1.26 | yes |
-| `gemini-3.1-pro-preview` | 70 | 12.86 ± 1.43 | 12.38 ± 2.08 | yes |
-| **`gemini-3.1-pro-preview`** | **69** | **13.04 ± 1.45** | **12.56 ± 2.11** | **yes** |
+| Judge | Items | Original runs | Harbor runs | Original | Harbor | Per-item gap, Harbor minus original |
+|---|---|---|---|---|---|---|
+| `gemini-3.8-flash` | 70 | 11.43 / 15.71 / 12.86 | 14.29 / 10.00 / 12.86 | 13.33 ± 1.26 | 12.38 ± 1.26 | −0.95 [−5.23, +3.32] |
+| `gemini-3.8-flash` | 69 | 11.59 / 15.94 / 13.04 | 14.49 / 10.14 / 13.04 | 13.53 ± 1.28 | 12.56 ± 1.28 | −0.97 [−5.30, +3.37] |
+| `gemini-3.1-pro-preview` | 70 | 11.43 / 15.71 / 11.43 | 15.71 / 8.57 / 12.86 | 12.86 ± 1.43 | 12.38 ± 2.08 | −0.48 [−3.92, +2.97] |
+| **`gemini-3.1-pro-preview`** | **69** | **11.59 / 15.94 / 11.59** | **15.94 / 8.70 / 13.04** | **13.04 ± 1.45** | **12.56 ± 2.11** | **−0.48 [−3.98, +3.02]** |
+
+The first row is the result posted on the adapter PR on 2026-12-19, before
+the judge changed. The judges differ on three attempts: original run 3,
+item 4586 (pass under `gemini-3.8-flash`, fail under `gemini-3.1-pro-preview`);
+Harbor run 1, item 1751 (fail, then pass); Harbor run 2, item 3811 (pass, then
+fail).
+
+**What the subset can show.** 17 of the 69 items pass in at least one of the
+six runs; the other 52 fail in every run on both sides. A run has 6 to 11
+passes. The comparison would show a large gap between the two sides; a gap
+of a few points (the interval above is about ±3.5 points wide) can stay
+unseen.
 
 The two judges give the same verdict on 349 of the 352 attempts on the 69
 items that have an answer (355 of 358 on the 70); the other 62 are empty and
@@ -204,8 +218,9 @@ answer with upstream's verification prompt and parser.
 | Network while the agent works | The relay's host only (Harbor's egress sidecar, used unchanged by the fork) | same |
 | Time limits | Agent 900 s, Codex install 1,800 s | same |
 | Judge | `gemini-3.1-pro-preview` at `https://app.ppapi.ai/v1`, upstream's verification prompt and parser, one call per rule; run on the host | same, in the separate verifier |
-| Items | 69 (`parity/parity_ids.txt`) | same |
+| Items | 69 (`parity/parity_ids.txt`); the agents ran these and item 378 | same |
 | Runs | 3, 2026-12-16 to 2026-12-18 (UTC); both sides of a run at the same time; judged 2026-12-27 | same |
+| Order | A 6-item sanity check (`parity/sanity_ids.txt`) before the first set of runs; four one-item probes through the relay before the reported runs; run 1; then runs 2 and 3 | same |
 
 **Why this judge.** Upstream uses several judge models. Six models check each
 human reference (`scripts/20c-verify_by_extra_models.py`). An item can enter
@@ -223,14 +238,32 @@ change was put to the reviewers on the adapter PR on 2026-12-25, before the
 second judging. Pass rates under this judge are not
 on the same scale as upstream's leaderboard numbers.
 
+The judge and the item list changed after a parity result was public:
+
+| Date (UTC) | Event |
+|---|---|
+| 2026-12-07 | Harbor team's guidance for this adapter (Discord): the judge is the paper's model |
+| 12-13 | Plan on the adapter PR: `gemini-3.8-flash`, the leaderboard scorer, with the question whether the paper's judge differs. Oracle with it: 890 of 911 |
+| 12-16 to 12-18 | Agent runs, judged as they ran with `gemini-3.8-flash` |
+| 12-19 | First parity result on the PR: 13.33 ± 1.26 vs 12.38 ± 1.26 (70 items) |
+| 12-20 | Upstream's release script read: the released verdicts on the references are Gemini 3.1 Pro's |
+| 12-20, 12-24 | Full reference run with `gemini-3.1-pro-preview`: 907 of 911 |
+| 12-25 | Judge change proposed on the PR, item 378 named as a likely exclusion. One reviewer agreed to the judge and asked that the left-out references stay documented (12-25, 12-28); a core reviewer's answer is still open |
+| 12-27 | Oracle with `harbor run` (908 of 911) and, in the same hours, the second judging of the stored answers; after both, the five repeats and the exclusion rule |
+
 ### Agent endpoint: a single-model relay
 
 Codex runs shell commands, and those commands can read the key Codex was
 started with. A key that can call several models lets the agent ask other
 models for the answer
 ([harbor-framework/harbor#4838](https://github.com/harbor-framework/harbor/issues/4838)).
-A first set of runs, where agent and judge shared one multi-model key, showed
-such calls on both sides; those runs are not reported here.
+A first set of runs (2026-12-13 to 12-15, three per side on the same 70 items,
+agent and judge on one multi-model key) showed such calls on both sides, in
+9 to 15 scored attempts per run. Those runs are no part of the result,
+and their folders are not published: the transcripts hold a provider key. As
+recorded then (judge `gemini-3.8-flash`): original 15.71 / 8.57 / 17.14,
+Harbor 10.00 / 12.86 and a third run left 2 items short when the judge
+endpoint failed.
 
 In the reported runs the agent gets the address of a relay and a run token.
 The relay holds the provider key (`https://app.ppapi.ai/v1`); the agent never
@@ -319,9 +352,21 @@ Scored attempts that did not finish normally:
 | Output limit (`max_output_tokens`) | 1 | 11 | 6 | 0 | 14 | 13 |
 | No or empty answer (all causes) | 4 | 15 | 9 | 3 | 15 | 16 |
 
-Every Codex transcript on both sides was checked: every failed turn ended on
-`max_output_tokens`, and every other unfinished attempt ended at the time
-limit. Every non-empty answer was judged; no judge failure was scored.
+`collect_parity.py` reads the Codex transcript of every attempt it would
+count, on both sides, and prints the endings per run. In these runs every
+failed turn carries Codex's output-limit message (`Incomplete response
+returned, reason: max_output_tokens`), and every attempt without a turn end
+reached the time limit; one of those, Harbor's item 3320 in run 3, timed out
+during a provider outage (see Interruptions). The collector leaves an attempt
+unscored, so the item has to run again, in three cases: a turn failed and no
+later turn completed, unless the failure is Codex's message for an output
+limit, an exhausted context or a refusal, or Harbor's error patterns name it
+as one of those (a provider, relay or network failure ends a turn the same
+way); the transcript has no turn end and the runner recorded no time limit;
+there is no transcript, or it names no session. None of the 420 attempts is
+such a case, and no two share a Codex session. Every non-empty
+answer was judged; no judge failure was scored, and no stored judge reply is
+empty or upstream's stand-in for a degenerate reply.
 
 ### Interruptions
 
@@ -369,8 +414,9 @@ still overlap.
 The provider's price for `deepseek-v4.1-flash` is unknown. The estimate uses
 the list price most providers in LiteLLM's table give for it ($0.30 / M input,
 $0.006 / M cached input, $1.20 / M output) and LiteLLM's `gemini-3.8-flash`
-price ($0.75 / M input, $3.75 / M output). The second judging is what the
-provider billed, about $0.005 per call. Token counts come from Codex's
+price ($0.75 / M input, $3.75 / M output). The second judging is an estimate
+at about $0.005 per call (the author's record of 50 requests to this model at
+another provider on 2026-12-20: $0.006 per call). Token counts come from Codex's
 session files of the counted attempts. The agents' own calls to the relay
 (about 1,860 requests), the uncounted attempts, the first set of runs with a
 shared key (not reported) and the offline reference run are outside the estimate.
@@ -478,6 +524,18 @@ Adapter PR: https://github.com/harbor-index/adapters/pull/71. Dataset PR: https:
 - **Outages.** Upstream scores a call that keeps failing as a fail. Here both
   sides run such an item again, so API outages do not lower the score. One
   item of run 3 is an exception (item 3320, see Interruptions).
+- **Lost sandbox after the answer (Harbor).** Harbor copies `/app/output` out
+  of the agent's container on a best-effort basis. If that copy fails (the
+  container is gone, for example), the verifier finds no answer and scores 0
+  with no error, while the fork's runner leaves such an attempt unscored.
+  `collect_parity.py` leaves those Harbor trials unscored too (it checks the
+  artifact manifest); all 210 manifests of the parity runs report the folder
+  as collected. The manifest cannot tell a failed copy from a folder the agent
+  deleted: such a Harbor trial stays unscored and the item runs again, where
+  the fork's runner scores a missing folder as a fail. The verifier cannot
+  tell the two apart either, so the fix belongs in Harbor; stopping the
+  grading after a failed transfer is proposed in
+  [harbor-framework/harbor#3531](https://github.com/harbor-framework/harbor/issues/3531).
 - **Trailing newlines.** The verifier drops trailing newlines from the answer
   file (file-writing agents usually end files with one); the fork's runner
   applies the same rule.
@@ -491,7 +549,7 @@ Adapter PR: https://github.com/harbor-index/adapters/pull/71. Dataset PR: https:
 ### Excluded items
 
 Four items are not adapted, because the judge fails their human reference in
-most of five repeats, so a model's verdict on them cannot be relied on.
+most of five repeats, so a fail on them says little about the translation.
 Upstream's released Gemini 3.1 Pro verdicts pass three of these references and
 fail the same rule of 378.
 
@@ -501,17 +559,22 @@ Colab's model proxy, `google.colab.ai`, base URL
 `https://mp.kaggle.net/models/openapi`) and with `harbor run` (2026-12-27,
 `https://app.ppapi.ai/v1`). Each reference that failed in either run was judged
 five more times at the second endpoint. An item is left out when its reference
-fails most of the five. The rule was set after the two full runs, because the
-set of failing references changed between them: only 4220 failed in both.
+fails most of the five. The rule was set on 2026-12-27, after the two full
+runs and after the second judging of the parity answers, because the set of
+failing references changed between the full runs: only 4220 failed in both.
+The 12-25 proposal had been to leave out every reference that fails the
+oracle. Of the four, only 378 is in the parity list, and its attempts fail on
+both sides in every run, so the rule changes no run's number of passes. Over
+all seven verdicts the left-out items pass 1 to 3 times and the kept ones 5.
 
-| Item | Rule the judge failed (abridged) | Offline | `harbor run` | Passes in 5 repeats | |
-|---|---|---|---|---|---|
-| 3999 | blavák refers to a person from Bratislava | fail | pass | 0 | left out |
-| 378 | identify jhamela as chaos/problem, machana is to cause | pass | fail | 1 | left out |
-| 4220 | "a lega tei de curmei" should be translated as "make up excuses to get out of doing something" | fail | fail | 1 | left out |
-| 4465 | "Prokaryotic" is translated as "Prokariotske", "eukaryotic" as "eukariotske" | fail | pass | 2 | left out |
-| 673 | conveys a bride receiving expensive traditional gifts, a lavish dowry or a substantial courtship offering | pass | fail | 4 | kept |
-| 2023 | the third occurrence is an abstract noun naming a flaw | fail | pass | 4 | kept |
+| Item | Rule the judge failed (abridged) | Offline | `harbor run` | Passes in 5 repeats | Passes of all 7 | |
+|---|---|---|---|---|---|---|
+| 3999 | blavák refers to a person from Bratislava | fail | pass | 0 | 1 | left out |
+| 378 | identify jhamela as chaos/problem, machana is to cause | pass | fail | 1 | 2 | left out |
+| 4220 | "a lega tei de curmei" should be translated as "make up excuses to get out of doing something" | fail | fail | 1 | 1 | left out |
+| 4465 | "Prokaryotic" is translated as "Prokariotske", "eukaryotic" as "eukariotske" | fail | pass | 2 | 3 | left out |
+| 673 | conveys a bride receiving expensive traditional gifts, a lavish dowry or a substantial courtship offering | pass | fail | 4 | 5 | kept |
+| 2023 | the third occurrence is an abstract noun naming a flaw | fail | pass | 4 | 5 | kept |
 
 | | Before exclusion | After exclusion |
 |---|---|---|

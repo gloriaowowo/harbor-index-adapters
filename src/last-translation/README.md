@@ -222,17 +222,21 @@ answer with upstream's verification prompt and parser.
 | Runs | 3, 2026-12-16 to 2026-12-18 (UTC); both sides of a run at the same time; judged 2026-12-27 | same |
 | Order | A 6-item sanity check (`parity/sanity_ids.txt`) before the first set of runs; four one-item probes through the relay before the reported runs; run 1; then runs 2 and 3 | same |
 
-**Why this judge.** Upstream uses several judge models. Six models check each
-human reference (`scripts/20c-verify_by_extra_models.py`). An item can enter
+**Why this judge.** The paper builds the benchmark with Gemini 3.1 Pro:
+contributors saw its verdict on each rule while they wrote an item ("we use
+Gemini 3.1 Pro with Prompt 2", Section 2), and it is one of the verifiers in
+the paper's Main Table 2. The paper names no single scorer and reports that
+pass rates are stable across verifiers. In upstream's code, six models check
+each human reference (`scripts/20c-verify_by_extra_models.py`). An item can enter
 `LTBv1-eval` only when its reference passes every rule under at least 75% of
 the models that gave a complete set of verdicts
 (`scripts/03a-prepare_release.py`).
 Of the six, upstream releases the verdicts of Gemini 3.1 Pro with the data
-(field `verified`). `gemini-3.8-flash` scores the leaderboard
-(`scripts/41-score_leaderboard.py`). The first oracle run here used the
+(field `verified`). `gemini-3.8-flash`, which the paper does not name, scores
+the leaderboard (`scripts/41-score_leaderboard.py`). The first oracle run here used the
 leaderboard judge and failed 21 of the 911 human references (2026-12-13).
-The judge was changed after that run, to the model whose verdicts on the
-references are public. A full run of the 911 references with it came first
+The judge was changed after that run, to the paper's verifier, whose verdicts
+on the references are public. A full run of the 911 references with it came first
 (2026-12-20 and 12-24, 907 pass; [Excluded items](#excluded-items)); then the
 change was put to the reviewers on the adapter PR on 2026-12-25, before the
 second judging. Pass rates under this judge are not
